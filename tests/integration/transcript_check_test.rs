@@ -1,0 +1,2814 @@
+//! Integration tests for `--check`: every turn is matched against a Claude Code transcript.
+
+use crate::helpers::transcript_lines::*;
+use agr::transcript::claude::{check_against, CheckReport};
+use agr::transcript::{Entry, PlainGap, TurnRole};
+use serde_json::json;
+
+const END_MS: i64 = START_MS + 600_000;
+
+fn check(entries: &[Entry], lines: &[String]) -> CheckReport {
+    check_against(entries, &lines.concat(), START_MS, END_MS).unwrap()
+}
+
+fn user(text: &str) -> Entry {
+    Entry::turn(0, 0, TurnRole::User, text)
+}
+
+fn answer(text: &str) -> Entry {
+    Entry::turn(0, 0, TurnRole::Assistant, text)
+}
+
+fn tool(text: &str) -> Entry {
+    Entry::turn(0, 0, TurnRole::Tool, text)
+}
+
+fn redrawn(role: TurnRole, text: &str) -> Entry {
+    Entry::redrawn_turn(0, 0, role, text)
+}
+
+#[test]
+fn typed_prompt_matches() {
+    let r = check(&[user("hello there")], &[typed("hello there", 1)]);
+    assert!(r.ok(), "{}", r.line());
+    assert_eq!(r.prompts, (1, 1));
+}
+
+#[test]
+fn sidechain_and_tag_messages_ignored() {
+    let lines = [
+        sidechain("hello there", 1),
+        typed("<system-reminder>noise</system-reminder>", 2),
+        typed("hello there", 3),
+    ];
+    let r = check(&[user("hello there")], &lines);
+    assert!(r.ok());
+    assert_eq!(r.prompts, (1, 1));
+}
+
+#[test]
+fn slash_command_matches_command_name_entry() {
+    let r = check(&[user("/model opus")], &[command("/model", "opus", 1)]);
+    assert!(r.ok(), "{}", r.line());
+    assert_eq!(r.prompts, (1, 1));
+}
+
+#[test]
+fn pasted_text_placeholder_matches() {
+    let long = "a very long pasted text\nwith many lines";
+    let r = check(&[user("[Pasted text #1 +30 lines]")], &[typed(long, 1)]);
+    assert!(r.ok(), "{}", r.line());
+}
+
+#[test]
+fn assistant_words_in_order_match() {
+    let lines = [
+        typed("hi", 1),
+        assistant_text("Session works. On branch main, the tree is clean.", 2),
+    ];
+    let r = check(
+        &[user("hi"), answer("Session works. On branch main, clean.")],
+        &lines,
+    );
+    assert!(r.ok(), "{}", r.line());
+    assert_eq!(r.answers, (1, 1));
+}
+
+#[test]
+fn markdown_markup_ignored() {
+    let text = "## Result\n\n| name | count |\n|------|-------|\n| `a` | **3** |\n\n- first item\n- second item";
+    let lines = [typed("go", 1), assistant_text(text, 2)];
+    let screen = "Result\n  name  count\n  a     3\n• first item\n• second item";
+    let r = check(&[user("go"), answer(screen)], &lines);
+    assert!(r.ok(), "{}", r.line());
+}
+
+#[test]
+fn a_made_up_answer_is_wrong() {
+    let lines = [typed("hi", 1), assistant_text("Session works.", 2)];
+    let r = check(&[user("hi"), answer("Something else entirely")], &lines);
+    assert!(!r.ok());
+    assert_eq!(r.wrong, 1);
+}
+
+#[test]
+fn tool_matches_by_position() {
+    let lines = [
+        typed("go", 1),
+        bash("t1", "ls -la /tmp", 2),
+        tool_result("t1", 3),
+    ];
+    let r = check(&[user("go"), tool("Bash(ls -la)\n⎿  total 0")], &lines);
+    assert!(r.ok(), "{}", r.line());
+    assert_eq!(r.tools, (1, 1));
+}
+
+#[test]
+fn more_tool_turns_than_tool_use_is_wrong() {
+    let lines = [typed("go", 1), bash("t1", "ls", 2), tool_result("t1", 3)];
+    let r = check(
+        &[user("go"), tool("Bash(ls)\n⎿  a"), tool("Bash(ls)\n⎿  a")],
+        &lines,
+    );
+    assert!(!r.ok());
+    assert!(r.wrong + r.duplicates >= 1);
+}
+
+#[test]
+fn order_going_back_is_wrong() {
+    let lines = [typed("first", 1), typed("second", 2)];
+    let r = check(&[user("second"), user("first")], &lines);
+    assert!(!r.ok());
+    assert_eq!(r.wrong, 1);
+}
+
+#[test]
+fn report_line_format() {
+    let lines = [
+        typed("hi", 1),
+        assistant_text("Hello.", 2),
+        bash("t1", "ls", 3),
+        tool_result("t1", 4),
+    ];
+    let entries = [
+        user("hi"),
+        answer("Hello."),
+        tool("Bash(ls)\n⎿  a (ctrl+o to expand)"),
+        Entry::gap(0, 0, PlainGap::Collapsed),
+    ];
+    let r = check(&entries, &lines);
+    assert_eq!(
+        r.line(),
+        "check: prompts 1/1 answers 1/1 tools 1/1 wrong 0 duplicates 0 stale-running 0 gaps collapsed=1 cut=0 unseen=0 unclassified=0 redrawn=0 redrawn-turns 0 wrong-flags 0 missing-flags 0 missing 0 erased-unsettled 0 overwritten-vanished 0 unverified 0 earlier-version-gaps 0 queued-preview-gaps 0"
+    );
+}
+
+#[test]
+fn redrawn_turns_match_like_others() {
+    let lines = [
+        typed("old question", -3600),
+        assistant_text("old answer", -3599),
+        typed("new question", 5),
+    ];
+    let entries = [
+        redrawn(TurnRole::User, "old question"),
+        redrawn(TurnRole::Assistant, "old answer"),
+        user("new question"),
+    ];
+    let r = check(&entries, &lines);
+    assert!(r.ok(), "{}", r.line());
+    assert_eq!(r.redrawn_matched, 2);
+}
+
+#[test]
+fn flag_on_new_entry_is_wrong_flag() {
+    let r = check(
+        &[redrawn(TurnRole::User, "typed now")],
+        &[typed("typed now", 5)],
+    );
+    assert!(!r.ok());
+    assert_eq!(r.wrong_flags, 1);
+}
+
+#[test]
+fn an_old_and_a_new_window_for_a_group_row_is_reported_as_a_flag_problem() {
+    // The resume draws the old prompt again. One shell call from before the recording and one
+    // new call are both free for a single group row. Only the age of the call tells which one the
+    // row is, so the check does not pick by the flag and does not pass it: it reports the flag.
+    let lines = [
+        typed("old prompt", -30),
+        bash("b0", "make old", -20),
+        tool_result("b0", -19),
+        bash("b1", "make new", 5),
+        tool_result("b1", 6),
+    ];
+    let new_row = [
+        redrawn(TurnRole::User, "old prompt"),
+        tool("Ran 1 shell command"),
+    ];
+    let r = check(&new_row, &lines);
+    assert_eq!((r.wrong_flags, r.missing_flags), (0, 1), "{:?}", r.problems);
+    let old_row = [
+        redrawn(TurnRole::User, "old prompt"),
+        redrawn(TurnRole::Tool, "Ran 1 shell command"),
+    ];
+    let r = check(&old_row, &lines);
+    assert_eq!((r.wrong_flags, r.missing_flags), (1, 0), "{:?}", r.problems);
+}
+
+#[test]
+fn an_other_age_window_that_a_later_row_was_planned_on_but_did_not_take_is_still_a_doubt() {
+    // Two old calls and a new one. The redrawn row takes the first old call. The new row is
+    // planned on the new call but takes the first free window after the cursor, which is the
+    // second old call (reported as its own missing flag). The new call stays free, so the age
+    // is still the only evidence for the redrawn row: a wrong flag, whatever the plan said.
+    let lines = [
+        typed("old prompt", -30),
+        bash("b0", "make old one", -20),
+        tool_result("b0", -19),
+        bash("b1", "make old two", -18),
+        tool_result("b1", -17),
+        bash("b2", "make new", 5),
+        tool_result("b2", 6),
+    ];
+    let rows = [
+        redrawn(TurnRole::User, "old prompt"),
+        redrawn(TurnRole::Tool, "Ran 1 shell command"),
+        tool("Ran 1 shell command"),
+    ];
+    let r = check(&rows, &lines);
+    assert_eq!(r.wrong_flags, 1, "{:?}", r.problems);
+}
+
+#[test]
+fn a_redrawn_group_row_pairs_with_the_old_call_and_a_new_row_with_the_new_one() {
+    let lines = [
+        typed("old prompt", -30),
+        bash("b0", "make old", -20),
+        tool_result("b0", -19),
+        bash("b1", "make new", 5),
+        tool_result("b1", 6),
+    ];
+    let rows = [
+        redrawn(TurnRole::User, "old prompt"),
+        redrawn(TurnRole::Tool, "Ran 1 shell command"),
+        tool("Ran 1 shell command"),
+    ];
+    let r = check(&rows, &lines);
+    assert!(r.ok(), "{:?}", r.problems);
+    assert_eq!((r.wrong_flags, r.missing_flags), (0, 0));
+    assert_eq!(r.redrawn_matched, 2);
+}
+
+#[test]
+fn missing_flag_on_old_entry_exits_1() {
+    let r = check(&[user("old question")], &[typed("old question", -3600)]);
+    assert!(!r.ok());
+    assert_eq!(r.missing_flags, 1);
+}
+
+#[test]
+fn report_counts_flags() {
+    let lines = [typed("old", -100), typed("new", 5), typed("older", -50)];
+    let entries = [
+        redrawn(TurnRole::User, "old"),
+        redrawn(TurnRole::User, "new"),
+        user("older"),
+    ];
+    let r = check(&entries, &lines);
+    assert_eq!(
+        (r.redrawn_matched, r.wrong_flags, r.missing_flags),
+        (2, 1, 1)
+    );
+    assert!(r
+        .line()
+        .contains("redrawn-turns 2 wrong-flags 1 missing-flags 1"));
+}
+
+#[test]
+fn slash_resume_matches_before_redrawn() {
+    let lines = [typed("old question", -3600), typed("new", 5)];
+    let ok = check(
+        &[
+            user("/resume"),
+            redrawn(TurnRole::User, "old question"),
+            user("new"),
+        ],
+        &lines,
+    );
+    assert!(ok.ok(), "{}", ok.line());
+    let wrong = check(&[user("/resume"), user("new")], &[typed("new", 5)]);
+    assert!(!wrong.ok());
+}
+
+#[test]
+fn tool_pairs_by_name_and_visible_args() {
+    let lines = [
+        typed("go", 1),
+        bash("t1", "cargo test --lib", 2),
+        tool_result("t1", 3),
+        bash("t2", "cargo build", 4),
+        tool_result("t2", 5),
+    ];
+    let entries = [
+        user("go"),
+        tool("Bash(cargo test…)\n⎿  ok"),
+        tool("Bash(cargo build)\n⎿  ok"),
+    ];
+    let r = check(&entries, &lines);
+    assert!(r.ok(), "{}", r.line());
+    assert_eq!(r.tools, (2, 2));
+    let swapped = check(
+        &[
+            user("go"),
+            tool("Bash(cargo build)\n⎿  ok"),
+            tool("Bash(cargo test…)\n⎿  ok"),
+        ],
+        &lines,
+    );
+    assert!(!swapped.ok());
+}
+
+#[test]
+fn duplicate_tool_turn_is_wrong() {
+    let lines = [typed("go", 1), bash("t1", "ls", 2), tool_result("t1", 3)];
+    let running = tool("Bash(ls)").running();
+    let gap = Entry::unclassified(0, 0, "Bash(ls)\n⎿  a");
+    let r = check(&[user("go"), running, gap], &lines);
+    assert!(!r.ok());
+    assert_eq!(r.duplicates, 1);
+}
+
+#[test]
+fn duplicate_assistant_or_user_is_wrong() {
+    let lines = [typed("hi", 1), assistant_text("Hello there friend.", 2)];
+    let twice_user = check(&[user("hi"), user("hi")], &lines);
+    assert!(
+        !twice_user.ok() && twice_user.duplicates == 1,
+        "{}",
+        twice_user.line()
+    );
+    let twice_answer = check(
+        &[
+            user("hi"),
+            answer("Hello there friend."),
+            answer("Hello there"),
+        ],
+        &lines,
+    );
+    assert!(
+        !twice_answer.ok() && twice_answer.duplicates == 1,
+        "{}",
+        twice_answer.line()
+    );
+}
+
+#[test]
+fn duplicate_gaps_alone_pass() {
+    let lines = [
+        typed("go", 1),
+        bash("t1", "ls", 2),
+        tool_result("t1", 3),
+        bash("t2", "ls", 2),
+        tool_result("t2", 3),
+    ];
+    let gaps = [
+        Entry::unclassified(0, 0, "Bash(ls)"),
+        Entry::unclassified(0, 0, "Bash(ls)"),
+        Entry::unclassified(0, 0, "Bash(ls)\n⎿  a"),
+    ];
+    let mut entries = vec![user("go")];
+    entries.extend(gaps);
+    let r = check(&entries, &lines);
+    assert!(r.ok(), "{}", r.line());
+    assert_eq!(r.duplicates, 0);
+    assert!(r.line().contains("unclassified=3"));
+}
+
+#[test]
+fn running_tool_with_result_is_wrong() {
+    let with_result = [typed("go", 1), bash("t1", "ls", 2), tool_result("t1", 3)];
+    let r = check(&[user("go"), tool("Bash(ls)").running()], &with_result);
+    assert!(!r.ok());
+    assert_eq!(r.stale_running, 1);
+    let no_result = [typed("go", 1), bash("t1", "ls", 2)];
+    assert!(check(&[user("go"), tool("Bash(ls)").running()], &no_result).ok());
+}
+
+#[test]
+fn report_counts_duplicates_and_stale_running() {
+    let lines = [typed("go", 1), bash("t1", "ls", 2), tool_result("t1", 3)];
+    let r = check(
+        &[user("go"), user("go"), tool("Bash(ls)").running()],
+        &lines,
+    );
+    assert_eq!((r.duplicates, r.stale_running), (1, 1));
+    assert!(r.line().contains("duplicates 1 stale-running 1"));
+}
+
+#[test]
+fn mcp_row_pairs_by_server_and_args() {
+    let resize = tool_use(
+        "t1",
+        "mcp__playwright__browser_resize",
+        json!({"width": 1440, "height": 900}),
+        2,
+    );
+    let slack = tool_use(
+        "t2",
+        "mcp__claude_ai_Slack__slack_search",
+        json!({"query": "release notes"}),
+        4,
+    );
+    let lines = [
+        typed("go", 1),
+        resize,
+        tool_result("t1", 3),
+        slack,
+        tool_result("t2", 5),
+    ];
+    let entries = [
+        user("go"),
+        tool("playwright - Resize browser window (MCP)(width: 1440, height: 900)\n⎿  ok"),
+        tool("Slack - Search messages (MCP)(query: release notes)\n⎿  ok"),
+    ];
+    let r = check(&entries, &lines);
+    assert!(r.ok(), "{}", r.line());
+    assert_eq!(r.tools, (2, 2));
+    let wrong_args = check(
+        &[user("go"), tool("playwright - Resize (MCP)(width: 800)")],
+        &lines,
+    );
+    assert!(!wrong_args.ok());
+}
+
+#[test]
+fn group_row_pairs_with_run_counts() {
+    let mut lines = vec![typed("go", 1)];
+    for i in 0..6 {
+        lines.push(tool_use(
+            &format!("s{i}"),
+            "mcp__claude_ai_Slack__slack_search",
+            json!({"query": i}),
+            2 + i,
+        ));
+    }
+    lines.push(bash("b1", "make build", 10));
+    lines.push(assistant_text("Done.", 11));
+    let ok = check(
+        &[
+            user("go"),
+            tool("Called Slack 6 times, ran 1 shell command"),
+            answer("Done."),
+        ],
+        &lines,
+    );
+    assert!(ok.ok(), "{}", ok.line());
+    assert_eq!(ok.tools, (7, 7));
+    let wrong = check(
+        &[
+            user("go"),
+            tool("Called Slack 7 times, ran 1 shell command"),
+            answer("Done."),
+        ],
+        &lines,
+    );
+    assert!(!wrong.ok());
+}
+
+#[test]
+fn problems_name_each_wrong_turn() {
+    let lines = [typed("first", 1), typed("second", 2)];
+    let r = check(
+        &[user("second"), user("first"), user("never typed")],
+        &lines,
+    );
+    assert_eq!(r.wrong, 2);
+    assert_eq!(r.problems.len(), 2);
+    assert!(r.problems[0].contains("order") && r.problems[0].contains("first"));
+    assert!(r.problems[1].contains("no match") && r.problems[1].contains("never typed"));
+}
+
+#[test]
+fn a_message_typed_while_the_agent_worked_matches() {
+    let lines = [
+        typed("go", 1),
+        queued("retry now", 2),
+        assistant_text("done", 3),
+    ];
+    let r = check(&[user("go"), user("retry now"), answer("done")], &lines);
+    assert!(r.ok(), "{}", r.line());
+    assert_eq!(r.prompts, (2, 2));
+}
+
+#[test]
+fn a_queued_message_that_was_never_typed_is_still_wrong() {
+    let lines = [typed("go", 1), queued("retry now", 2)];
+    let r = check(&[user("go"), user("something else")], &lines);
+    assert_eq!(r.wrong, 1, "{}", r.line());
+}
+
+#[test]
+fn a_queued_notification_is_not_a_typed_message() {
+    let lines = [
+        typed("go", 1),
+        queued("<task-notification>x</task-notification>", 2),
+    ];
+    let r = check(&[user("go")], &lines);
+    assert_eq!(r.prompts, (1, 1), "{}", r.line());
+}
+
+const TABLE_PART: &str =
+    "Result:\n\n| Item | Note |\n|---|---|\n| one typed turn | a short remark here |\n\nThe end.";
+
+#[test]
+fn table_cells_wrapped_on_screen_still_match() {
+    let screen = "Result:\n┌──────────┬───────────┐\n│ Item     │ Note      │\n├──────────┼───────────┤\n│ one      │ a short   │\n│ typed    │ remark    │\n│ turn     │ here      │\n└──────────┴───────────┘\nThe end.";
+    let r = check(
+        &[user("go"), answer(screen)],
+        &[typed("go", 1), assistant_text(TABLE_PART, 2)],
+    );
+    assert!(r.ok(), "{}", r.line());
+}
+
+#[test]
+fn a_made_up_table_word_is_still_wrong() {
+    let screen = "Result:\n┌──────────┬───────────┐\n│ one      │ a short   │\n│ typed    │ invented  │\n└──────────┴───────────┘\nThe end.";
+    let r = check(
+        &[user("go"), answer(screen)],
+        &[typed("go", 1), assistant_text(TABLE_PART, 2)],
+    );
+    assert_eq!(r.wrong, 1, "{}", r.line());
+}
+
+#[test]
+fn table_words_before_the_text_that_precedes_them_are_wrong() {
+    let screen = "The end.\n│ one typed turn │ a short remark here │";
+    let r = check(
+        &[user("go"), answer(screen)],
+        &[typed("go", 1), assistant_text(TABLE_PART, 2)],
+    );
+    assert_eq!(r.wrong, 1, "{}", r.line());
+}
+
+#[test]
+fn a_task_notification_row_matches_its_summary() {
+    let lines = [
+        typed("go", 1),
+        notification("Background command \"Build it\" completed (exit code 0)", 2),
+        notification("Agent \"Review it\" finished", 3),
+    ];
+    let entries = [
+        user("go"),
+        tool("Background command \"Build it\"\ncompleted (exit code 0)"),
+        tool("Agent \"Review it\" finished · 3m 15s"),
+    ];
+    let r = check(&entries, &lines);
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(r.prompts, (1, 1), "a notification is not a prompt");
+}
+
+#[test]
+fn a_notification_the_transcript_never_had_is_wrong() {
+    let lines = [typed("go", 1)];
+    let entries = [user("go"), tool("Agent \"Review it\" finished · 3m 15s")];
+    assert_eq!(check(&entries, &lines).wrong, 1);
+    let lines = [typed("go", 1), notification("Agent \"Other\" finished", 2)];
+    assert_eq!(check(&entries, &lines).wrong, 1);
+}
+
+#[test]
+fn a_tool_path_the_screen_abbreviates_matches_the_full_path() {
+    let path = "/Users/me/.claude/projects/-Users-me-git-x/memory/note.md";
+    let lines = [
+        typed("go", 1),
+        tool_use("w1", "Write", json!({"file_path": path, "content": "x"}), 2),
+        tool_result("w1", 3),
+    ];
+    let shown = |text: &str| check(&[user("go"), tool(text)], &lines);
+    assert!(shown("Write(~/.claude/projects/-Users-me…/memory/note.md)").ok());
+    assert!(shown("Write(~/.claude/projects/-Users-me-git-x/memory/note.md)").ok());
+    assert_eq!(
+        shown("Write(~/.claude/projects/-Users-me…/memory/other.md)").wrong,
+        1
+    );
+    assert_eq!(shown("Write(~/.claude/work/…/memory/note.md)").wrong, 1);
+}
+
+#[test]
+fn a_task_notification_that_arrived_while_the_agent_worked_matches() {
+    let note = "<task-notification>\n<summary>Agent \"Review it\" finished</summary>\n</task-notification>";
+    let lines = [typed("go", 1), queued(note, 2)];
+    let entries = [user("go"), tool("Agent \"Review it\" finished · 3m 15s")];
+    let r = check(&entries, &lines);
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(r.prompts, (1, 1));
+}
+
+#[test]
+fn a_table_drawn_as_records_matches_the_markdown_table() {
+    let part = "Intro text.\n\n| Months | Count |\n|---|---|\n| first | 150 |\n| second | 61 |\n\nEnd here.";
+    let lines = [typed("go", 1), assistant_text(part, 2)];
+    let rule = "────────────────────";
+    let screen = format!(
+        "Intro text.\n\nMonths: first\nCount: 150\n{rule}\nMonths: second\nCount: 61\n\nEnd here."
+    );
+    let r = check(&[user("go"), answer(&screen)], &lines);
+    assert!(r.ok(), "{}", r.line());
+    let made_up = screen.replace("second", "third");
+    assert_eq!(check(&[user("go"), answer(&made_up)], &lines).wrong, 1);
+    let prose = format!("Intro text.\n\nMonths first Count 150 invented\n{rule}\n\nEnd here.");
+    assert_eq!(check(&[user("go"), answer(&prose)], &lines).wrong, 1);
+}
+
+#[test]
+fn a_typed_message_with_a_result_row_shows_only_what_comes_before_it() {
+    let typed_text = "pasted from my terminal\n\n  Counting resets\n  ⎿  $ grep it\nand more";
+    let lines = [typed(typed_text, 1)];
+    let shown = |text: &str| check(&[user(text)], &lines);
+    assert!(shown("pasted from my terminal\n\n  Counting resets").ok());
+    assert_eq!(shown("pasted from my terminal").wrong, 1);
+    assert_eq!(
+        shown("pasted from my terminal\n\n  Counting resets\nmore").wrong,
+        1
+    );
+}
+
+fn stop_lines() -> Vec<String> {
+    vec![
+        typed("go", 1),
+        bash("b1", "cat > x.mjs <<'EOF' && node x.mjs", 2),
+        background_result("b1", "bk1", 3),
+        tool_use("s1", "TaskStop", json!({"task_id": "bk1"}), 4),
+        tool_result("s1", 5),
+    ]
+}
+
+#[test]
+fn stop_task_shows_the_command_of_the_task_it_stops() {
+    let shown = |body: &str| {
+        let stop = tool(&format!("Stop Task\n⎿  {body} · stopped"));
+        let start = tool("Bash(cat > x.mjs <<'EOF' && node x.mjs)\n⎿  Running in the background");
+        check(&[user("go"), start, stop], &stop_lines())
+    };
+    let r = shown("cat > x.mjs <<'EOF' &&\n   node x.mjs");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(shown("cat > x.mjs <<'EOF' &&…").wrong, 0);
+    assert_eq!(shown("rm -rf something else").wrong, 1);
+}
+
+#[test]
+fn a_made_up_message_sharing_the_shown_prefix_is_wrong() {
+    let typed_text = "pasted from my terminal\n  ⎿  $ grep it\nand more";
+    let lines = [typed(typed_text, 1)];
+    let shown = |text: &str| check(&[user(text)], &lines);
+    assert!(shown("pasted from my terminal").ok());
+    assert_eq!(shown("pasted from my terminal and invented words").wrong, 1);
+    assert_eq!(shown("pasted from my terminal\nsomething else").wrong, 1);
+}
+
+#[test]
+fn a_record_table_cell_wrapped_over_a_blank_row_still_matches() {
+    let part = "Intro.\n\n| Option | What it does |\n|---|---|\n| first | puts its temp files there, where you see them |\n| second | other |\n\nEnd.";
+    let rule = "────────────────────";
+    let screen = format!("Intro.\n\nOption: first\nWhat it does: puts\n\n  its temp files there, where you see them\n{rule}\nOption: second\nWhat it does: other\n\nEnd.");
+    let r = check(
+        &[user("go"), answer(&screen)],
+        &[typed("go", 1), assistant_text(part, 2)],
+    );
+    assert!(r.ok(), "{}", r.line());
+}
+
+#[test]
+fn a_tool_row_labelled_by_its_description_pairs_with_that_call() {
+    let lines = [
+        typed("go", 1),
+        tool_use(
+            "d1",
+            "Bash",
+            json!({"command": "cargo test --lib", "description": "Running full checks"}),
+            2,
+        ),
+        tool_result("d1", 3),
+    ];
+    let shown = |text: &str| check(&[user("go"), tool(text)], &lines);
+    assert!(shown("Running full checks · 6s\n⎿  $ cargo test --lib").ok());
+    assert!(shown("Running full checks · 1m 56s\n⎿  $ cargo test…").ok());
+    assert!(shown("Running full checks").ok());
+    // The label of a row that shows its command is not the description, 351 of 365 rows on the
+    // archive differ, so the command decides. A label alone has nothing else to be paired by.
+    assert!(shown("Running other checks · 6s\n⎿  $ cargo test --lib").ok());
+    assert_eq!(shown("Running other checks").wrong, 1);
+    assert_eq!(shown("Running full checks · 6s\n⎿  $ rm -rf /").wrong, 1);
+}
+
+#[test]
+fn one_bad_match_is_one_wrong_turn() {
+    let lines = [
+        typed("alpha one", 1),
+        typed("beta two", 2),
+        typed("gamma three", 3),
+        typed("delta four", 4),
+        typed("ok", 5),
+    ];
+    let entries = [
+        user("alpha one"),
+        user("ok"),
+        user("beta two"),
+        user("gamma three"),
+        user("delta four"),
+    ];
+    let r = check(&entries, &lines);
+    assert_eq!(r.wrong, 1, "{:?}", r.problems);
+    assert!(r.problems[0].contains("ok"), "{:?}", r.problems);
+}
+
+#[test]
+fn an_agent_row_pairs_by_subagent_type_and_description() {
+    let lines = [
+        typed("go", 1),
+        tool_use(
+            "a1",
+            "Agent",
+            json!({"description": "Sync module architecture redesign", "subagent_type": "architect", "prompt": "do it"}),
+            2,
+        ),
+        tool_result("a1", 3),
+    ];
+    let shown = |text: &str| check(&[user("go"), tool(text)], &lines);
+    assert!(shown(
+        "architect(Sync module architecture redesign)\n⎿  Backgrounded agent (↓ to manage)"
+    )
+    .ok());
+    assert_eq!(
+        shown("architect(Something made up)\n⎿  Backgrounded agent").wrong,
+        1
+    );
+    assert_eq!(
+        shown("reviewer(Sync module architecture redesign)\n⎿  Done").wrong,
+        1
+    );
+}
+
+#[test]
+fn backticks_of_a_typed_message_are_drawn_as_code_not_as_characters() {
+    let lines = [typed("Run `ls /tmp` and `ls /` now", 1)];
+    assert!(check(&[user("Run ls /tmp and ls / now")], &lines).ok());
+    assert_eq!(check(&[user("Run ls /var and ls / now")], &lines).wrong, 1);
+}
+
+#[test]
+fn a_group_row_with_one_call_and_the_expand_hint_pairs_with_the_mcp_run() {
+    let lines = [
+        typed("go", 1),
+        tool_use("m1", "mcp__harness__echo", json!({"text": "hi"}), 2),
+        tool_result("m1", 3),
+    ];
+    let r = check(
+        &[user("go"), tool("Called harness (ctrl+o to expand)")],
+        &lines,
+    );
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    let other = check(
+        &[user("go"), tool("Called other (ctrl+o to expand)")],
+        &lines,
+    );
+    assert_eq!(other.wrong, 1);
+}
+
+#[test]
+fn a_tool_call_written_twice_in_the_transcript_is_one_call() {
+    let lines = [
+        typed("go", 1),
+        tool_use("m1", "mcp__harness__echo", json!({"text": "hi"}), 2),
+        tool_use("m1", "mcp__harness__echo", json!({"text": "hi"}), 2),
+        tool_result("m1", 3),
+    ];
+    let r = check(
+        &[user("go"), tool("Called harness (ctrl+o to expand)")],
+        &lines,
+    );
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(r.tools, (1, 1), "the call is counted once");
+}
+
+#[test]
+fn a_tool_search_before_the_calls_is_not_drawn_in_the_group() {
+    let lines = [
+        typed("go", 1),
+        tool_use(
+            "s1",
+            "ToolSearch",
+            json!({"query": "select:mcp__harness__echo"}),
+            2,
+        ),
+        tool_result("s1", 3),
+        tool_use("m1", "mcp__harness__echo", json!({"text": "hi"}), 4),
+        tool_result("m1", 5),
+    ];
+    let r = check(
+        &[user("go"), tool("Called harness (ctrl+o to expand)")],
+        &lines,
+    );
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+}
+
+#[test]
+fn a_read_group_row_pairs_with_the_calls_of_the_run_and_counts_must_match() {
+    let lines = [
+        typed("go", 1),
+        bash("b1", "cat lines.txt", 2),
+        tool_result("b1", 3),
+        tool_use("r1", "Read", json!({"file_path": "/x/a.txt"}), 4),
+        tool_result("r1", 5),
+    ];
+    let shown = |text: &str| check(&[user("go"), tool(text)], &lines);
+    assert!(shown("Read 2 files (ctrl+o to expand)").ok());
+    // The rows of a run must cover all its calls, one row for two calls leaves one out.
+    assert_eq!(shown("Read 1 file (ctrl+o to expand)").wrong, 1);
+    assert_eq!(shown("Read 3 files (ctrl+o to expand)").wrong, 1);
+    let one = [
+        typed("go", 1),
+        bash("b1", "cat lines.txt", 2),
+        tool_result("b1", 3),
+    ];
+    let r = check(&[user("go"), tool("Read 1 file (ctrl+o to expand)")], &one);
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+}
+
+#[test]
+fn a_teammate_finished_row_pairs_with_its_idle_notification() {
+    let lines = [
+        typed("go", 1),
+        teammate_idle(
+            "builder-one",
+            "I've written the design for the compare view and pushed it.",
+            2,
+        ),
+    ];
+    let shown = |text: &str| check(&[user("go"), tool(text)], &lines);
+    let full = "Teammate @builder-one finished I've written the design for the compare view and pushed it.";
+    assert!(shown(full).ok());
+    assert!(
+        shown("Teammate @builder-one finished I've written the design for the\ncompare view…").ok()
+    );
+    assert_eq!(
+        shown("Teammate @builder-two finished I've written the design").wrong,
+        1
+    );
+    assert_eq!(
+        shown("Teammate @builder-one finished something else entirely").wrong,
+        1
+    );
+    assert_eq!(
+        check(&[user("go")], &lines).prompts,
+        (1, 1),
+        "a notification is no prompt"
+    );
+}
+
+#[test]
+fn fetch_answers_and_launched_agents_pair_with_their_calls() {
+    let lines = [
+        typed("go", 1),
+        tool_use(
+            "f1",
+            "WebFetch",
+            json!({"url": "https://example.org/a", "prompt": "x"}),
+            2,
+        ),
+        tool_result("f1", 3),
+        tool_use(
+            "q1",
+            "AskUserQuestion",
+            json!({"questions": [{"question": "Add links?"}]}),
+            4,
+        ),
+        tool_result_text(
+            "q1",
+            "Your questions have been answered: \"Add links?\"=\"yes\". Go on.",
+            5,
+        ),
+        tool_use(
+            "a1",
+            "Agent",
+            json!({"description": "One", "subagent_type": "writer"}),
+            6,
+        ),
+        tool_use(
+            "a2",
+            "Agent",
+            json!({"description": "Two", "subagent_type": "writer"}),
+            6,
+        ),
+        tool_result("a1", 7),
+        tool_result("a2", 7),
+    ];
+    // One row against a long transcript: the calls between are not the subject here.
+    let shown = |text: &str| {
+        let mut r = check(&[user("go"), tool(text)], &lines);
+        r.missing = 0;
+        r.problems.retain(|p| !p.starts_with("missing:"));
+        r
+    };
+    assert!(shown("Fetch(https://example.org/a)\n⎿  Received 3KB (200 OK)").ok());
+    assert_eq!(
+        shown("Fetch(https://example.org/other)\n⎿  Received").wrong,
+        1
+    );
+    let q = shown("User answered Claude's questions:\n⎿  · Add links? → yes");
+    assert!(q.ok(), "{:?}", q.problems);
+    assert!(shown("2 background agents launched (↓ to manage)\n├ writer One\n└ writer Two").ok());
+    assert_eq!(shown("3 background agents launched (↓ to manage)").wrong, 1);
+}
+
+#[test]
+fn a_shell_group_counts_only_the_shell_calls_of_its_run() {
+    let lines = [
+        typed("go", 1),
+        bash("b1", "ls", 2),
+        tool_use(
+            "e1",
+            "Edit",
+            json!({"file_path": "/x/a.rs", "old_string": "a", "new_string": "b"}),
+            3,
+        ),
+        bash("b2", "pwd", 4),
+        tool_result("b1", 5),
+        tool_result("e1", 5),
+        tool_result("b2", 5),
+    ];
+    let shown = |text: &str| check(&[user("go"), tool(text)], &lines);
+    // An edit between two shell calls is drawn as its own row, it splits the group.
+    assert_eq!(shown("Ran 2 shell commands").wrong, 1);
+    assert_eq!(shown("Ran 3 shell commands").wrong, 1);
+}
+
+#[test]
+fn a_teammate_row_is_drawn_without_the_markdown_marks_of_the_result() {
+    let lines = [
+        typed("go", 1),
+        teammate_idle("ux", "**Build 43ba342 is not ready.** I ran `cargo test` and it showed three failures today.", 2),
+    ];
+    let shown = |text: &str| check(&[user("go"), tool(text)], &lines);
+    assert!(shown("Teammate @ux finished Build 43ba342 is not ready. I ran cargo test and it showed three failures today.").ok());
+    assert_eq!(shown("Teammate @ux finished Build 43ba342 is not ready. I ran cargo test and it showed no failures today.").wrong, 1);
+}
+
+#[test]
+fn a_teammate_message_may_come_after_the_another_session_line() {
+    let body = "{\"type\":\"idle_notification\",\"from\":\"ux\",\"result\":\"The build is ready for the next review round today.\"}";
+    let text = format!("Another Claude session sent a message:\n<teammate-message teammate_id=\"ux\" color=\"green\">\n{body}\n</teammate-message>");
+    let lines = [typed("go", 1), typed(&text, 2)];
+    let r = check(
+        &[
+            user("go"),
+            tool("Teammate @ux finished The build is ready for the next review round today."),
+        ],
+        &lines,
+    );
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+}
+
+#[test]
+fn consecutive_group_rows_split_one_run_of_calls() {
+    // No text between the calls, so the transcript has one run, the screen draws two groups.
+    let lines = [
+        typed("go", 1),
+        bash("b1", "make a", 2),
+        tool_result("b1", 3),
+        bash("b2", "make b", 4),
+        bash("b3", "make c", 4),
+        tool_result("b2", 5),
+        tool_result("b3", 5),
+    ];
+    let both = [
+        user("go"),
+        tool("Ran 1 shell command"),
+        tool("Ran 2 shell commands"),
+    ];
+    let r = check(&both, &lines);
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    let too_many = [
+        user("go"),
+        tool("Ran 2 shell commands"),
+        tool("Ran 2 shell commands"),
+    ];
+    // Two rows of two cannot cover three calls without sharing one.
+    assert!(!check(&too_many, &lines).ok());
+    assert_eq!(
+        check(&[user("go"), tool("Ran 4 shell commands")], &lines).wrong,
+        1
+    );
+}
+
+#[test]
+fn three_group_rows_split_one_run_of_calls() {
+    // The screen draws a group of one three times in a row, the calls have no text between.
+    let lines = [
+        typed("go", 1),
+        bash("b1", "make a", 2),
+        bash("b2", "make b", 3),
+        bash("b3", "make c", 4),
+        tool_result("b1", 5),
+        tool_result("b2", 5),
+        tool_result("b3", 5),
+    ];
+    let three = [
+        user("go"),
+        tool("Ran 1 shell command"),
+        tool("Ran 1 shell command"),
+        tool("Ran 1 shell command"),
+    ];
+    let r = check(&three, &lines);
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    let four = [
+        user("go"),
+        tool("Ran 1 shell command"),
+        tool("Ran 1 shell command"),
+        tool("Ran 1 shell command"),
+        tool("Ran 1 shell command"),
+    ];
+    assert!(!check(&four, &lines).ok(), "a fourth row has no call left");
+}
+
+#[test]
+fn a_redrawn_copy_of_a_matched_turn_is_not_a_duplicate() {
+    // A second /resume draws the history again, its turns are matched before.
+    // The history is older than the recording, a second /resume draws it twice.
+    let lines = [typed("hi there", -20), assistant_text("Hello.", -19)];
+    let twice = [
+        user("hi there"),
+        answer("Hello."),
+        redrawn(TurnRole::User, "hi there"),
+        redrawn(TurnRole::Assistant, "Hello."),
+    ];
+    let r = check(&twice, &lines);
+    assert_eq!(r.duplicates, 0, "{:?}", r.problems);
+    let plain = [user("hi there"), answer("Hello."), user("hi there")];
+    assert_eq!(check(&plain, &lines).duplicates, 1);
+}
+
+#[test]
+fn a_group_row_must_cover_exactly_its_calls_and_all_calls_of_its_run() {
+    let two_bash = [
+        typed("go", 1),
+        bash("b1", "make build", 2),
+        bash("b2", "make test", 3),
+        tool_result("b1", 4),
+        tool_result("b2", 4),
+    ];
+    let one = check(&[user("go"), tool("Ran 1 shell command")], &two_bash);
+    assert_eq!(one.wrong, 1, "{:?}", one.problems);
+    assert!(check(&[user("go"), tool("Ran 2 shell commands")], &two_bash).ok());
+    let two_ls = [
+        typed("go", 1),
+        tool_use("l1", "LS", json!({"path": "/a"}), 2),
+        tool_use("l2", "LS", json!({"path": "/b"}), 3),
+        tool_result("l1", 4),
+        tool_result("l2", 4),
+    ];
+    let listed = check(&[user("go"), tool("Listed 1 directory")], &two_ls);
+    assert_eq!(listed.wrong, 1, "{:?}", listed.problems);
+    assert!(check(&[user("go"), tool("Listed 2 directories")], &two_ls).ok());
+}
+
+#[test]
+fn bash_counts_as_a_read_only_with_a_read_command() {
+    let calls = |a: &str, b: &str| {
+        [
+            typed("go", 1),
+            bash("b1", a, 2),
+            bash("b2", b, 3),
+            tool_result("b1", 4),
+            tool_result("b2", 4),
+        ]
+    };
+    let tests = calls("npm test", "npm run lint");
+    assert_eq!(check(&[user("go"), tool("Read 2 files")], &tests).wrong, 1);
+    let reads = calls("cat a.txt", "head -n 5 b.txt");
+    assert!(check(&[user("go"), tool("Read 2 files")], &reads).ok());
+    assert_eq!(
+        check(&[user("go"), tool("Ran 2 shell commands")], &reads).wrong,
+        1
+    );
+    let search = calls("grep -rn foo src", "rg bar src");
+    assert!(check(&[user("go"), tool("Searched for 2 patterns")], &search).ok());
+}
+
+#[test]
+fn the_probe_table_sets_the_command_kinds() {
+    // Measured with the live probe `kinds` (ADR 3.4): these are drawn as a row of their own,
+    // `cd` and `echo` and every command not probed included.
+    let one = |cmd: &str, row: &str| {
+        let lines = [typed("go", 1), bash("b1", cmd, 2), tool_result("b1", 3)];
+        check(&[user("go"), tool(row)], &lines).wrong
+    };
+    for cmd in [
+        "cd . && ls",
+        "echo hi",
+        "sed -n 1,3p a",
+        "git status",
+        "which git",
+        "du -sh .",
+    ] {
+        assert_eq!(one(cmd, "Listed 1 directory"), 1, "{cmd}");
+        assert_eq!(one(cmd, "Read 1 file"), 1, "{cmd}");
+        assert_eq!(one(cmd, "Ran 1 shell command"), 0, "{cmd}");
+    }
+    for (cmd, row) in [
+        ("sort a | head -n 2", "Read 1 file"),
+        ("jq -n 1", "Read 1 file"),
+        ("cat a | grep -c x", "Searched for 1 pattern"),
+        ("find . -name a", "Searched for 1 pattern"),
+        ("tree", "Listed 1 directory"),
+    ] {
+        assert_eq!(one(cmd, row), 0, "{cmd}");
+    }
+}
+
+#[test]
+fn a_chain_of_a_read_and_a_listing_is_a_listing_and_a_chain_with_cd_is_a_shell_row() {
+    // Measured with the live probe `kinds` (ADR 3.4): `ls && cat` gives `Listed 1 directory`,
+    // `cd . && ls && cat` and `cd . && grep` give a `Bash(...)` row of their own.
+    let one = |cmd: &str, row: &str| {
+        let lines = [typed("go", 1), bash("b1", cmd, 2), tool_result("b1", 3)];
+        check(&[user("go"), tool(row)], &lines).wrong
+    };
+    for cmd in ["ls && cat a", "cat a && ls", "ls; cat a"] {
+        assert_eq!(one(cmd, "Listed 1 directory"), 0, "{cmd}");
+        assert_eq!(one(cmd, "Read 1 file"), 1, "{cmd}");
+    }
+    assert_eq!(one("grep x a | wc -l", "Searched for 1 pattern"), 0);
+    for cmd in [
+        "cd . && ls && cat a",
+        "cd . && grep x a",
+        "cd . && npm test && ls",
+    ] {
+        assert_eq!(one(cmd, "Listed 1 directory"), 1, "{cmd}");
+        assert_eq!(one(cmd, "Searched for 1 pattern"), 1, "{cmd}");
+        assert_eq!(one(cmd, "Ran 1 shell command"), 0, "{cmd}");
+    }
+}
+
+#[test]
+fn a_newline_separates_commands_and_a_substitution_does_not() {
+    // Measured with the live probe `kinds`, inline auto mode: `ls` and `date` on two lines are a
+    // `Bash(...)` row of their own, `cat $(ls lines.txt)` and the backtick form are `Read 1 file`.
+    let one = |cmd: &str, row: &str| {
+        let lines = [typed("go", 1), bash("b1", cmd, 2), tool_result("b1", 3)];
+        check(&[user("go"), tool(row)], &lines).wrong
+    };
+    assert_eq!(one("ls\ndate", "Listed 1 directory"), 1);
+    assert_eq!(one("ls\ndate", "Ran 1 shell command"), 0);
+    assert_eq!(one("cat a\ngrep x a", "Searched for 1 pattern"), 0);
+    assert_eq!(one("grep \"a\nb\" lines.txt", "Searched for 1 pattern"), 0);
+    for cmd in ["cat $(ls lines.txt)", "cat `ls lines.txt`"] {
+        assert_eq!(one(cmd, "Read 1 file"), 0, "{cmd}");
+        assert_eq!(one(cmd, "Ran 1 shell command"), 1, "{cmd}");
+    }
+}
+
+#[test]
+fn group_rows_of_one_run_take_free_calls_in_order() {
+    // A row of two, then two rows of one, over four calls. The plan knows first positions only,
+    // the second row would start at the second call, which the first row holds.
+    let lines = [
+        typed("go", 1),
+        bash("b1", "make a", 2),
+        bash("b2", "make b", 3),
+        bash("b3", "make c", 4),
+        bash("b4", "make d", 5),
+        tool_result("b1", 6),
+        tool_result("b2", 6),
+        tool_result("b3", 6),
+        tool_result("b4", 6),
+    ];
+    let rows = [
+        user("go"),
+        tool("Ran 2 shell commands"),
+        tool("Ran 1 shell command"),
+        tool("Ran 1 shell command"),
+    ];
+    let r = check(&rows, &lines);
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    // Negative: a fourth row has no call left, and a row of three over the same four is wrong.
+    let extra = [
+        user("go"),
+        tool("Ran 2 shell commands"),
+        tool("Ran 1 shell command"),
+        tool("Ran 1 shell command"),
+        tool("Ran 1 shell command"),
+    ];
+    assert!(!check(&extra, &lines).ok());
+    let short = [
+        user("go"),
+        tool("Ran 2 shell commands"),
+        tool("Ran 1 shell command"),
+    ];
+    assert!(!check(&short, &lines).ok(), "two calls are in no row");
+}
+
+#[test]
+fn a_group_row_does_not_take_a_call_that_an_own_row_pairs_with() {
+    // Three calls: the group row of two and the own row of the last. The group row also fits
+    // the last two calls, but the own row names the last call.
+    let lines = [
+        typed("go", 1),
+        bash("b1", "make a", 2),
+        bash("b2", "make b", 3),
+        bash("b3", "make c", 4),
+        tool_result("b1", 5),
+        tool_result("b2", 5),
+        tool_result("b3", 5),
+    ];
+    let both = [
+        user("go"),
+        tool("Ran 2 shell commands"),
+        tool("Bash(make c)"),
+    ];
+    let r = check(&both, &lines);
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    // Negative: a group of two and an own row of a call that is in no window left is wrong.
+    let again = [
+        user("go"),
+        tool("Ran 2 shell commands"),
+        tool("Bash(make c)"),
+        tool("Bash(make b)"),
+    ];
+    assert!(!check(&again, &lines).ok());
+}
+
+#[test]
+fn an_invented_group_row_over_the_total_of_the_calls_is_wrong() {
+    // Two runs, two calls then one. The rows add up to four calls, there are three: the free call
+    // of the other run does not rescue an extra row of the first.
+    let lines = [
+        typed("go", 1),
+        assistant_text("First part.", 2),
+        bash("b1", "make a", 3),
+        bash("b2", "make b", 4),
+        tool_result("b1", 5),
+        tool_result("b2", 5),
+        assistant_text("Second part.", 6),
+        bash("b3", "make c", 7),
+        tool_result("b3", 8),
+    ];
+    let right = [
+        user("go"),
+        answer("First part."),
+        tool("Ran 2 shell commands"),
+        answer("Second part."),
+        tool("Ran 1 shell command"),
+    ];
+    assert!(check(&right, &lines).ok());
+    let invented = [
+        user("go"),
+        answer("First part."),
+        tool("Ran 2 shell commands"),
+        tool("Ran 1 shell command"),
+        answer("Second part."),
+        tool("Ran 1 shell command"),
+    ];
+    let r = check(&invented, &lines);
+    assert!(!r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(r.wrong + r.duplicates, 1, "{:?}", r.problems);
+}
+
+#[test]
+fn a_single_row_and_a_group_row_for_one_call_are_one_wrong_row() {
+    // One call, drawn as an own row and as a group row. One of the two is wrong, never both and
+    // never none. The own row names the command and pairs with it, so the count-only group row
+    // is the one reported, in either order.
+    let lines = [
+        typed("go", 1),
+        bash("b1", "make a", 2),
+        tool_result("b1", 3),
+    ];
+    let both = [
+        user("go"),
+        tool("Ran 1 shell command"),
+        tool("Bash(make a)"),
+    ];
+    let r = check(&both, &lines);
+    assert_eq!(r.wrong + r.duplicates, 1, "{:?}", r.problems);
+    assert!(
+        r.problems[0].contains("Ran 1 shell command"),
+        "{:?}",
+        r.problems
+    );
+    let single_first = [
+        user("go"),
+        tool("Bash(make a)"),
+        tool("Ran 1 shell command"),
+    ];
+    let r = check(&single_first, &lines);
+    assert_eq!(r.wrong + r.duplicates, 1, "{:?}", r.problems);
+    assert!(
+        r.problems[0].contains("Ran 1 shell command"),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[test]
+fn a_heredoc_body_is_no_command() {
+    // Measured with the live probe `kinds`, auto mode, inline and full-screen: `cat <<EOF` with a
+    // plain body and with an apostrophe in the body are `Read 1 file`.
+    let one = |cmd: &str, row: &str| {
+        let lines = [typed("go", 1), bash("b1", cmd, 2), tool_result("b1", 3)];
+        check(&[user("go"), tool(row)], &lines).wrong
+    };
+    for cmd in [
+        "cat <<EOF\nhello\nworld\nEOF",
+        "cat <<EOF\ndon't panic\nEOF",
+        "cat <<'EOF'\nrm x; echo $(date)\nEOF",
+        "cat <<-EOF\n\thello\n\tEOF",
+    ] {
+        assert_eq!(one(cmd, "Read 1 file"), 0, "{cmd}");
+        assert_eq!(one(cmd, "Ran 1 shell command"), 1, "{cmd}");
+    }
+    // A command after the closing word is a command of its own, and a body line that only
+    // starts with the word does not close it.
+    assert_eq!(one("cat <<EOF\nhello\nEOF\ndate", "Read 1 file"), 1);
+    assert_eq!(one("cat <<EOF\nhello\nEOF\ndate", "Ran 1 shell command"), 0);
+    assert_eq!(one("cat <<EOF\nEOF2\ndate\nEOF", "Read 1 file"), 0);
+    // A shift is no heredoc, the lines after it stay commands.
+    assert_eq!(one("cat $((1<<2))\ndate", "Read 1 file"), 1);
+}
+
+/// Calls and rows of one run drawn in order: `calls` shell calls with a background notice after
+/// the first `before` of them, rows of the given sizes around the notice.
+fn run_with_notice(
+    before: usize,
+    after: usize,
+    rows_before: &[usize],
+    rows_after: &[usize],
+) -> (Vec<String>, Vec<Entry>) {
+    let row = |n: usize| {
+        tool(&format!(
+            "Ran {n} shell command{}",
+            if n == 1 { "" } else { "s" }
+        ))
+    };
+    let mut lines = vec![typed("go", 1), assistant_text("First part.", 2)];
+    for i in 0..before {
+        lines.push(bash(&format!("b{i}"), &format!("make {i}"), 3 + i as i64));
+        lines.push(tool_result(&format!("b{i}"), 20));
+    }
+    lines.push(notification(
+        "Background command \"Wait for it\" completed (exit code 0)",
+        30,
+    ));
+    for i in before..before + after {
+        lines.push(bash(&format!("b{i}"), &format!("make {i}"), 31 + i as i64));
+        lines.push(tool_result(&format!("b{i}"), 60));
+    }
+    lines.push(assistant_text("Second part.", 70));
+    let mut rows = vec![user("go"), answer("First part.")];
+    rows.extend(rows_before.iter().map(|n| row(*n)));
+    rows.push(tool(
+        "Background command \"Wait for it\"\ncompleted (exit code 0)",
+    ));
+    rows.extend(rows_after.iter().map(|n| row(*n)));
+    rows.push(answer("Second part."));
+    (lines, rows)
+}
+
+#[test]
+fn a_group_row_before_a_background_notice_takes_the_calls_before_it() {
+    // Rebuilt from an archive slice with neutral names: one run of five shell calls, a background
+    // task ends after the second. The screen draws a row of two, the notice, a row of two and a
+    // row of one. The plan can put the first row on calls two and three, which leaves call one in
+    // no row and the last row taking a call twice.
+    let (lines, rows) = run_with_notice(2, 3, &[2], &[2, 1]);
+    let r = check(&rows, &lines);
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+}
+
+#[test]
+fn rows_that_do_not_add_up_to_the_calls_of_a_run_with_a_notice_are_wrong() {
+    // The same run with one row too many, one too few, and one count too high: the earliest free
+    // window must not let any of them pass.
+    for (rows_before, rows_after) in [
+        (vec![2], vec![2, 1, 1]),
+        (vec![2], vec![2]),
+        (vec![2], vec![3, 1]),
+        (vec![3], vec![2, 1]),
+        (vec![1], vec![2, 1]),
+        (vec![], vec![2, 1]),
+    ] {
+        let (lines, rows) = run_with_notice(2, 3, &rows_before, &rows_after);
+        let r = check(&rows, &lines);
+        assert!(!r.ok(), "{rows_before:?} {rows_after:?} passed");
+    }
+}
+
+#[test]
+fn a_listing_in_a_chain_with_a_search_is_a_listing() {
+    // Probe `kinds`, default and auto mode: `ls | grep line` and `ls && grep line lines.txt`
+    // are drawn as `Listed 1 directory`.
+    let one = |cmd: &str, row: &str| {
+        let lines = [typed("go", 1), bash("b1", cmd, 2), tool_result("b1", 3)];
+        check(&[user("go"), tool(row)], &lines).wrong
+    };
+    for cmd in ["ls | grep line", "ls && grep line lines.txt"] {
+        assert_eq!(one(cmd, "Listed 1 directory"), 0, "{cmd}");
+        assert_eq!(one(cmd, "Searched for 1 pattern"), 1, "{cmd}");
+    }
+    assert_eq!(one("cat a | grep x", "Searched for 1 pattern"), 0);
+}
+
+#[test]
+fn quotes_and_redirections_do_not_split_a_command() {
+    // Measured with the live probe `kinds`, default and auto mode (ADR 3.4): a bar or an
+    // ampersand inside quotes or a redirection is no separator.
+    let one = |cmd: &str, row: &str| {
+        let lines = [typed("go", 1), bash("b1", cmd, 2), tool_result("b1", 3)];
+        check(&[user("go"), tool(row)], &lines).wrong
+    };
+    for (cmd, row) in [
+        (
+            "grep -E \"line 1|line 2\" lines.txt",
+            "Searched for 1 pattern",
+        ),
+        ("grep \"a; rm x\" lines.txt", "Searched for 1 pattern"),
+        ("cat lines.txt 2>&1", "Read 1 file"),
+        (
+            "cat lines.txt | grep -c line 2>/dev/null",
+            "Searched for 1 pattern",
+        ),
+        ("ls > out.txt", "Listed 1 directory"),
+        ("cat lines.txt &> out.txt", "Read 1 file"),
+    ] {
+        assert_eq!(one(cmd, row), 0, "{cmd}");
+        assert_eq!(one(cmd, "Ran 1 shell command"), 1, "{cmd}");
+    }
+    // A real separator after a quote or a redirection still splits.
+    for cmd in [
+        "grep \"a|b\" lines.txt; rm x",
+        "cat lines.txt 2>&1 && npm test",
+        "grep 'a' lines.txt & rm x",
+    ] {
+        assert_eq!(one(cmd, "Searched for 1 pattern"), 1, "{cmd}");
+        assert_eq!(one(cmd, "Read 1 file"), 1, "{cmd}");
+        assert_eq!(one(cmd, "Ran 1 shell command"), 0, "{cmd}");
+    }
+}
+
+#[test]
+fn the_answers_of_a_question_row_are_compared_with_the_transcript() {
+    let result =
+        "Your questions have been answered: \"Add links?\"=\"Yes, add links\". You can continue.";
+    let lines = [
+        typed("go", 1),
+        tool_use(
+            "q1",
+            "AskUserQuestion",
+            json!({"questions": [{"question": "Add links?"}]}),
+            2,
+        ),
+        tool_result_text("q1", result, 3),
+    ];
+    let shown = |text: &str| check(&[user("go"), tool(text)], &lines);
+    assert!(shown("User answered Claude's questions:\n⎿  · Add links? → Yes, add links").ok());
+    assert_eq!(
+        shown("User answered Claude's questions:\n⎿  · Add links? → no").wrong,
+        1
+    );
+}
+
+#[test]
+fn a_redrawn_copy_of_a_turn_of_this_recording_is_a_duplicate() {
+    let lines = [typed("hi there", 1)];
+    let r = check(
+        &[user("hi there"), redrawn(TurnRole::User, "hi there")],
+        &lines,
+    );
+    assert_eq!(r.duplicates, 1, "{:?}", r.problems);
+}
+
+#[test]
+fn sed_is_a_shell_command_with_or_without_n() {
+    // Measured on the archive: counting `sed -n` as a read raised the wrong turns, from 194 to 214
+    // uncovered runs and from 112 to 189 order problems, so it stays a shell command.
+    let calls = [
+        typed("go", 1),
+        bash("b1", "cd ../x && sed -n 80,140p src/a.rs", 2),
+        bash("b2", "sed -i '' 's/a/b/' src/a.rs", 3),
+        tool_result("b1", 4),
+        tool_result("b2", 4),
+    ];
+    assert!(check(&[user("go"), tool("Ran 2 shell commands")], &calls).ok());
+    assert_eq!(
+        check(
+            &[user("go"), tool("Read 1 file, ran 1 shell command")],
+            &calls
+        )
+        .wrong,
+        1
+    );
+}
+
+fn gap(reason: PlainGap) -> Entry {
+    Entry::gap(0, 0, reason)
+}
+
+#[test]
+fn an_answer_part_between_two_matched_turns_that_is_not_drawn_is_missing() {
+    let lines = [
+        typed("go", 1),
+        assistant_text("first part is here", 2),
+        assistant_text("second part is here", 3),
+        assistant_text("third part is here", 4),
+    ];
+    let r = check(
+        &[
+            user("go"),
+            answer("first part is here"),
+            answer("third part is here"),
+        ],
+        &lines,
+    );
+    assert_eq!(r.missing, 1, "{:?}", r.problems);
+    assert!(!r.ok());
+    assert!(r.problems.iter().any(|p| p.starts_with("missing:")));
+}
+
+#[test]
+fn a_tool_call_and_a_prompt_between_two_matched_turns_that_are_not_drawn_are_missing() {
+    let lines = [
+        typed("go", 1),
+        bash("b1", "echo one", 2),
+        tool_result("b1", 3),
+        typed("then this", 4),
+        bash("b2", "echo two", 5),
+        tool_result("b2", 6),
+        bash("b3", "echo three", 7),
+        tool_result("b3", 8),
+    ];
+    let r = check(
+        &[
+            user("go"),
+            tool("Bash(echo one)\n⎿  one"),
+            tool("Bash(echo three)\n⎿  three"),
+        ],
+        &lines,
+    );
+    assert_eq!(r.missing, 2, "{:?}", r.problems);
+}
+
+#[test]
+fn a_gap_or_an_unmatched_turn_between_the_matched_turns_excuses_the_items_between() {
+    let lines = [
+        typed("go", 1),
+        assistant_text("first part is here", 2),
+        assistant_text("second part is here", 3),
+        assistant_text("third part is here", 4),
+    ];
+    let with_gap = check(
+        &[
+            user("go"),
+            answer("first part is here"),
+            gap(PlainGap::Unseen),
+            answer("third part is here"),
+        ],
+        &lines,
+    );
+    assert_eq!(with_gap.missing, 0, "{:?}", with_gap.problems);
+}
+
+#[test]
+fn items_before_the_first_and_after_the_last_matched_turn_are_not_missing() {
+    let lines = [
+        typed("early", 1),
+        assistant_text("first part is here", 2),
+        assistant_text("second part is here", 3),
+        assistant_text("tail part is here", 4),
+    ];
+    let r = check(
+        &[answer("first part is here"), answer("second part is here")],
+        &lines,
+    );
+    assert_eq!(r.missing, 0, "{:?}", r.problems);
+}
+
+#[test]
+fn every_teammate_message_of_one_entry_pairs() {
+    let block = |from: &str, result: &str| {
+        let body = json!({"type": "idle_notification", "from": from, "result": result});
+        format!(
+            "<teammate-message teammate_id=\"{from}\" color=\"blue\">\n{body}\n</teammate-message>"
+        )
+    };
+    let text = format!(
+        "Another Claude session sent a message:\n{}\n\n{}",
+        block(
+            "builder5",
+            "I sent the lead the cut proposal and wait for the go."
+        ),
+        block(
+            "builder5",
+            "I made the branch for the trim in a new worktree."
+        )
+    );
+    let lines = [typed("go", 1), typed(&text, 2)];
+    let shown = |rows: &[&str]| {
+        let mut entries = vec![user("go")];
+        entries.extend(rows.iter().map(|r| tool(r)));
+        check(&entries, &lines)
+    };
+    let r = shown(&[
+        "Teammate @builder5 finished I sent the lead the cut proposal and wait for the go.",
+        "Teammate @builder5 finished I made the branch for the trim in a new worktree.",
+    ]);
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    let r = shown(&["Teammate @builder5 finished I made the branch for a made up reason."]);
+    assert_eq!(r.wrong, 1, "{:?}", r.problems);
+}
+
+#[test]
+fn stop_task_shows_the_description_of_the_agent_or_workflow_it_stops() {
+    let lines = [
+        typed("go", 1),
+        tool_use("s1", "TaskStop", json!({"task_id": "a92491"}), 3),
+        tool_result_text(
+            "s1",
+            "{\"message\":\"Successfully stopped task: a92491 (cl-python-eval-tools research)\",\"task_id\":\"a92491\",\"task_type\":\"local_agent\",\"command\":\"cl-python-eval-tools research\"}",
+            4,
+        ),
+    ];
+    let shown = |body: &str| {
+        let stop = tool(&format!("Stop Task\n⎿  {body} · stopped"));
+        check(&[user("go"), stop], &lines)
+    };
+    let r = shown("cl-python-eval-tools research");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(
+        shown("cl-python-eval-tools\n   research").wrong,
+        0,
+        "wrapped"
+    );
+    assert_eq!(shown("cl-python-eval-tools made up").wrong, 1);
+    assert_eq!(shown("cl-statistics stats calibration").wrong, 1);
+}
+
+const LIMIT: &str = "You've hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your 5-hour limit resets 10:10pm (Europe/Berlin)";
+
+#[test]
+fn a_failed_teammate_row_pairs_with_its_failure_reason() {
+    let lines = [typed("go", 1), teammate_failed("architect-a", LIMIT, 2)];
+    let shown = |text: &str| check(&[user("go"), tool(text)], &lines);
+    let r = shown("Teammate @architect-a failed: You've hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your 5-hour limit");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(shown("Teammate @architect-b failed: You've hit your individual spend limit · run /usage-credits to ask your admin").wrong, 1);
+    assert_eq!(shown("Teammate @architect-a failed: The disk is full and nothing could be written to it any more").wrong, 1);
+}
+
+#[test]
+fn a_teammate_row_cannot_quote_the_line_of_another_notice_under_it() {
+    let lines = [
+        typed("go", 1),
+        teammate_idle(
+            "architect-b",
+            "Position B is written and I wait for the other architect to answer me.",
+            2,
+        ),
+        teammate_failed("architect-a", LIMIT, 3),
+    ];
+    let shown = |under: &str| {
+        let row = format!("Teammate @architect-b finished\nPosition B is written and I wait for the other architect to answer me.\n⎿  {under}");
+        check(&[user("go"), tool(&row)], &lines)
+    };
+    // The failure line is architect-a's notice, not architect-b's.
+    assert_eq!(
+        shown("You've hit your individual spend limit · run /usage-credits to ask your admin")
+            .wrong,
+        1
+    );
+    assert_eq!(
+        shown("The build is green and every test passed on the first run").wrong,
+        1
+    );
+    // No line under it pairs as before.
+    let row = "Teammate @architect-b finished Position B is written and I wait for the other architect to answer me.";
+    assert!(check(&[user("go"), tool(row)], &lines).ok());
+}
+
+fn stop_result(text: &str) -> Vec<String> {
+    vec![
+        typed("go", 1),
+        tool_use("s1", "TaskStop", json!({"task_id": "bz10mjqnu"}), 2),
+        tool_result_text("s1", text, 3),
+    ]
+}
+
+#[test]
+fn stop_task_row_cut_by_the_screen_is_the_start_of_the_command_of_the_result() {
+    let message = "Successfully stopped task: bz10mjqnu (cd ../gwc-diag && cat > T.swift <<'EOF'\nimport Testing\nEOF\ndocker run --rm swift:6.0)";
+    let lines = stop_result(&json!({"message": message, "task_id": "bz10mjqnu"}).to_string());
+    let shown = |body: &str| {
+        check(
+            &[user("go"), tool(&format!("Stop Task\n⎿  {body} · stopped"))],
+            &lines,
+        )
+    };
+    let r = shown("cd ../gwc-diag && cat > T.swift <<'EOF'    import Testing…");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(
+        shown("cd ../gwc-diag && cat > T.swift <<'EOF' import Testing").wrong,
+        1,
+        "no cut mark, not the whole command"
+    );
+    assert_eq!(
+        shown("cd ../other && cat > T.swift <<'EOF'    import Testing…").wrong,
+        1
+    );
+}
+
+#[test]
+fn an_interrupted_line_under_a_stop_task_row_is_chrome_and_other_lines_are_not() {
+    let lines = stop_result("{\"message\":\"Successfully stopped task: bz10mjqnu (cl research)\"}");
+    let shown = |under: &str| {
+        let row = format!("Stop Task\n⎿  cl research · stopped\n⎿  {under}");
+        check(&[user("go"), tool(&row)], &lines)
+    };
+    let r = shown("Interrupted · What should Claude do instead?");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(shown("Everything went fine").wrong, 1);
+}
+
+#[test]
+fn a_stop_task_error_row_pairs_with_the_error_result_of_the_call() {
+    let lines = stop_result(
+        "<tool_use_error>Task bz10mjqnu is not running (status: completed)</tool_use_error>",
+    );
+    let shown = |body: &str| {
+        check(
+            &[user("go"), tool(&format!("Stop Task\n⎿  {body}"))],
+            &lines,
+        )
+    };
+    let r = shown("Error: Task bz10mjqnu is not running (status: completed)");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(
+        shown("Error: Task other1 is not running (status: completed)").wrong,
+        1
+    );
+}
+
+#[test]
+fn a_bare_stop_task_row_needs_a_stop_call() {
+    let lines = stop_result("ok");
+    assert!(check(&[user("go"), tool("Stop Task")], &lines).ok());
+    let none = [typed("go", 1), bash("b1", "ls", 2)];
+    assert_eq!(check(&[user("go"), tool("Stop Task")], &none).wrong, 1);
+}
+
+#[test]
+fn a_calling_row_is_a_group_row_in_the_running_state() {
+    let lines = [
+        typed("go", 1),
+        tool_use("m1", "mcp__bifrost__search", json!({"q": "a"}), 2),
+        tool_result("m1", 3),
+        tool_use("m2", "mcp__bifrost__fetch", json!({"q": "b"}), 4),
+        tool_result("m2", 5),
+    ];
+    let shown = |row: &str| check(&[user("go"), tool(row)], &lines);
+    let r = shown("Calling bifrost 2 times…");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(shown("Calling bifrost 3 times…").wrong, 1, "count");
+    assert_eq!(shown("Calling slack 2 times…").wrong, 1, "server");
+}
+
+#[test]
+fn a_calling_row_may_name_shell_commands_too() {
+    let lines = [
+        typed("go", 1),
+        tool_use("m1", "mcp__bifrost__search", json!({"q": "a"}), 2),
+        tool_use("b1", "Bash", json!({"command": "curl -s x"}), 3),
+    ];
+    let shown = |row: &str| check(&[user("go"), tool(row)], &lines);
+    let r = shown("Calling bifrost, running 1 shell command…");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(shown("Calling bifrost, running 2 shell commands…").wrong, 1);
+}
+
+#[test]
+fn the_command_under_a_calling_row_must_be_one_of_its_calls() {
+    let lines = [
+        typed("go", 1),
+        tool_use("m1", "mcp__bifrost__search", json!({"q": "a"}), 2),
+        tool_use(
+            "b1",
+            "Bash",
+            json!({"command": "curl -s https://x.org/a"}),
+            3,
+        ),
+    ];
+    let shown = |under: &str| {
+        let row = format!("Calling bifrost, running 1 shell command…\n⎿  {under}");
+        check(&[user("go"), tool(&row)], &lines)
+    };
+    let r = shown("$ curl -s https://x.org/a");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(shown("$ rm -rf /").wrong, 1);
+}
+
+#[test]
+fn a_finished_group_row_keeps_pairing_with_a_note_of_a_result_under_it() {
+    let lines = [typed("go", 1), bash("b1", "git status", 2)];
+    let row = "Ran 1 shell command\n⎿  Resuming agent a7b13cb";
+    let r = check(&[user("go"), tool(row)], &lines);
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+}
+
+#[test]
+fn a_web_search_row_pairs_with_the_query_of_a_web_search_call() {
+    let lines = [
+        typed("go", 1),
+        tool_use(
+            "w1",
+            "WebSearch",
+            json!({"query": "Bifrost MCP OAuth dynamic client registration", "allowed_domains": ["docs.getbifrost.ai"]}),
+            2,
+        ),
+        tool_result("w1", 3),
+    ];
+    let shown = |call: &str| {
+        check(
+            &[user("go"), tool(&format!("{call}\n⎿  Did 1 search in 13s"))],
+            &lines,
+        )
+    };
+    let r = shown("Web Search(\"Bifrost MCP OAuth dynamic          client registration\")");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(shown("Web Search(\"Something else entirely\")").wrong, 1);
+}
+
+#[test]
+fn a_running_shell_row_is_a_group_row_and_its_command_must_be_a_call_of_the_run() {
+    let lines = [
+        typed("go", 1),
+        bash_in(
+            "b1",
+            "cd /work/repo; cargo test --lib 2>&1 | tail -3",
+            "/work/repo",
+            2,
+        ),
+        tool_result("b1", 3),
+    ];
+    let shown = |row: &str| check(&[user("go"), tool(row)], &lines);
+    let r = shown("Running 1 shell command…");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    let r = shown("Running 1 shell command…\n⎿  $ cargo test --lib 2>&1 | tail -3");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    // Wrapped in the middle of a word, with the counter the screen adds.
+    let r = shown("Running 1 shell command…\n⎿  $ cd /work/repo; cargo te\n   st --lib 2>&1 | tail -3 (6s · 3 lines)");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(
+        shown("Running 1 shell command…\n⎿  $ rm -rf /").wrong,
+        1,
+        "made-up command"
+    );
+    assert_eq!(shown("Running 2 shell commands…").wrong, 1, "count");
+}
+
+#[test]
+fn a_dynamic_workflow_row_pairs_with_the_description_of_a_workflow_call() {
+    let script = "export const meta = {\n  name: 'engine-research',\n  description: 'Research existing engines and the native route that can run graphs',\n  phases: [],\n}\n";
+    let lines = [
+        typed("go", 1),
+        tool_use("w1", "Workflow", json!({"script": script}), 2),
+        tool_result("w1", 3),
+    ];
+    let shown = |row: &str| check(&[user("go"), tool(row)], &lines);
+    let r = shown(
+        "Dynamic workflow \"Research existing engines and the native\nroute that can run graphs\"",
+    );
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    let r = shown("Dynamic workflow \"Research existing engines and the native route…");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(
+        shown("Dynamic workflow \"Build three prototypes\"").wrong,
+        1
+    );
+    assert_eq!(
+        check(
+            &[
+                user("go"),
+                tool("Dynamic workflow \"Research existing engines\"")
+            ],
+            &[typed("go", 1), bash("b1", "ls", 2)]
+        )
+        .wrong,
+        1,
+        "no workflow call"
+    );
+}
+
+#[test]
+fn a_system_notice_row_pairs_with_the_informational_entry() {
+    let lines = [
+        typed("go", 1),
+        system_notice(
+            "Usage limit reached · continuing automatically at 6:20pm · esc to cancel",
+            2,
+        ),
+    ];
+    let shown = |row: &str| check(&[user("go"), tool(row)], &lines);
+    let r = shown("Usage limit reached · continuing automatically at 6:20pm · esc to cancel");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(
+        shown("Usage limit reached · continuing automatically at 9:30pm · esc to cancel").wrong,
+        1
+    );
+}
+
+#[test]
+fn an_agent_row_may_end_in_the_model_it_runs_on() {
+    let lines = [
+        typed("go", 1),
+        tool_use(
+            "a1",
+            "Agent",
+            json!({"description": "Cold read of the README", "subagent_type": "reader", "model": "sonnet"}),
+            2,
+        ),
+        tool_result("a1", 3),
+    ];
+    let shown = |row: &str| check(&[user("go"), tool(row)], &lines);
+    let r = shown("reader(Cold read of the README) Sonnet 5.5");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(shown("reader(Cold read of the manual) Sonnet 5.5").wrong, 1);
+    assert_eq!(
+        shown("reader(Cold read of the README) and more words").wrong,
+        1,
+        "only a model name"
+    );
+}
+
+#[test]
+fn a_reading_row_with_the_same_path_under_it_pairs_with_a_read_call() {
+    let lines = [
+        typed("go", 1),
+        tool_use(
+            "r1",
+            "Read",
+            json!({"file_path": "/Users/me/.claude/memory/form.md"}),
+            2,
+        ),
+        tool_result("r1", 3),
+    ];
+    let shown = |row: &str| check(&[user("go"), tool(row)], &lines);
+    let r = shown("Reading ~/.claude/memory/form.md\n⎿  ~/.claude/memory/form.md");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(
+        shown("Reading ~/.claude/memory/other.md\n⎿  ~/.claude/memory/other.md").wrong,
+        1
+    );
+}
+
+#[test]
+fn a_labelled_bash_row_needs_a_bash_call_with_that_command() {
+    let lines = [
+        typed("go", 1),
+        tool_use("r1", "Read", json!({"file_path": "/x/cargo test"}), 2),
+        tool_result("r1", 3),
+    ];
+    let r = check(&[user("go"), tool("Checking\n⎿  $ cargo test")], &lines);
+    assert_eq!(r.wrong, 1, "{:?}", r.problems);
+}
+
+#[test]
+fn a_notification_row_with_its_error_text_under_it_pairs_and_made_up_text_does_not() {
+    let note = "<task-notification>\n<task-id>a1</task-id>\n<status>failed</status>\n<summary>Agent \"Fix it\" failed: Agent terminated early due to an API error (error type rate_limit)</summary>\n<note>The limit resets at 6:20pm. Send the agent a message to let it continue.</note>\n</task-notification>";
+    let lines = [typed("go", 1), typed(note, 2)];
+    let shown = |under: &str| {
+        let row = format!("Agent \"Fix it\" failed: Agent terminated early due to an API error (error type rate_limit)\n⎿  {under}");
+        check(&[user("go"), tool(&row)], &lines)
+    };
+    let r = shown("The limit resets at 6:20pm. Send the agent a mes…");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(shown("Everything finished without trouble").wrong, 1);
+}
+
+#[test]
+fn a_notification_row_with_a_duration_and_a_note_of_another_tool_under_it_keeps_pairing() {
+    let lines = [
+        typed("go", 1),
+        notification("Agent \"Review it\" finished", 2),
+    ];
+    let row = "Agent \"Review it\" finished · 31m 32s\n⎿  Resuming agent a2355dd\n⎿  Allowed by auto mode";
+    let r = check(&[user("go"), tool(row)], &lines);
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+}
+
+#[test]
+fn a_duplicate_connector_is_drawn_with_its_number_in_brackets() {
+    let lines = [
+        typed("go", 1),
+        tool_use(
+            "m1",
+            "mcp__claude_ai_Datadog_2__search_logs",
+            json!({"query": "a"}),
+            2,
+        ),
+        tool_result("m1", 3),
+    ];
+    let shown = |row: &str| check(&[user("go"), tool(row)], &lines);
+    let r = shown("Called Datadog (2)");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    let r = shown("Datadog (2) - Search logs (MCP)(query: a)");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(shown("Called Datadog (3)").wrong, 1);
+    assert_eq!(
+        shown("Called Datadog").wrong,
+        1,
+        "the number is part of the name"
+    );
+}
+
+#[test]
+fn a_stop_task_row_cut_to_one_word_pairs_with_nothing() {
+    let lines = [
+        typed("go", 1),
+        tool_use("s1", "TaskStop", json!({"task_id": "t1"}), 2),
+        tool_result_text(
+            "s1",
+            "{\"message\":\"Successfully stopped task: t1 (cargo test --lib)\"}",
+            3,
+        ),
+        tool_use("s2", "TaskStop", json!({"task_id": "t2"}), 4),
+        tool_result_text(
+            "s2",
+            "{\"message\":\"Successfully stopped task: t2 (cargo build)\"}",
+            5,
+        ),
+    ];
+    let shown = |body: &str| {
+        check(
+            &[user("go"), tool(&format!("Stop Task\n⎿  {body} · stopped"))],
+            &lines,
+        )
+    };
+    assert_eq!(shown("ca…").wrong, 1);
+    assert_eq!(shown("cargo…").wrong, 1, "program only fits two calls");
+    assert_eq!(
+        shown("cargo te…").wrong,
+        0,
+        "program and a start of the argument, one call"
+    );
+}
+
+fn running_stop_lines() -> Vec<String> {
+    vec![
+        typed("go", 1),
+        bash("b1", "cargo test --lib", 2),
+        tool_result("b1", 3),
+    ]
+}
+
+fn running_tool() -> Entry {
+    tool("Bash(cargo test --lib)").running()
+}
+
+#[test]
+fn stale_running_skips_turn_followed_by_cut() {
+    let entries = [
+        user("go"),
+        running_tool(),
+        Entry::gap(0, 0, agr::transcript::PlainGap::Cut),
+    ];
+    let r = check(&entries, &running_stop_lines());
+    assert_eq!(r.stale_running, 0, "{}\n{:?}", r.line(), r.problems);
+}
+
+#[test]
+fn running_tool_whose_finish_was_on_screen_is_still_stale() {
+    let entries = [user("go"), running_tool()];
+    let r = check(&entries, &running_stop_lines());
+    assert_eq!(r.stale_running, 1, "{}\n{:?}", r.line(), r.problems);
+}
+
+#[test]
+fn a_typed_slash_command_pairs_with_the_local_command_entry() {
+    let lines = [
+        typed("go", 1),
+        local_command("rename", "Gateway Rollout Preps", 2),
+        local_command("login", "", 3),
+    ];
+    let r = check(
+        &[
+            user("go"),
+            user("/rename Gateway Rollout Preps"),
+            user("/login"),
+        ],
+        &lines,
+    );
+    assert!(r.ok(), "{:?}", r.problems);
+    // A command the transcript never ran is wrong.
+    let made_up = check(&[user("go"), user("/not-a-command now")], &lines);
+    assert_eq!(made_up.wrong, 1, "{:?}", made_up.problems);
+    // The same entry pairs once.
+    let twice = check(&[user("go"), user("/login"), user("/login")], &lines);
+    assert_eq!(twice.duplicates + twice.wrong, 1, "{:?}", twice.problems);
+}
+
+#[test]
+fn an_idle_message_without_a_result_is_drawn_as_the_raw_text_cut_by_the_screen() {
+    // Measured on the archive: no `result` to draw as `Teammate @x finished …`, the screen shows the
+    // start of the message and an ellipsis.
+    let body = "Another Claude session sent a message:\n<teammate-message teammate_id=\"builder-tasks\" color=\"blue\">\n{\"type\":\"idle_notification\",\"from\":\"builder-tasks\",\"idleReason\":\"available\"}\n</teammate-message>";
+    let lines = [typed("go", 1), typed(body, 2)];
+    let drawn = "Another Claude session sent a message: <teammate-message teammate_id=\"builder-tasks\" color=\"blue\"> {\"type\":\"idle_notification\",\"from\":\"builder-tasks\"…";
+    let r = check(&[user("go"), user(drawn)], &lines);
+    assert!(r.ok(), "{:?}", r.problems);
+    let other = drawn.replace("builder-tasks", "writer-text");
+    let wrong = check(&[user("go"), user(&other)], &lines);
+    assert_eq!(wrong.wrong, 1, "{:?}", wrong.problems);
+}
+
+/// A transcript of a prompt, an item and two answers, the screen draws the answers only.
+fn between_two_answers(item: String) -> CheckReport {
+    let lines = [
+        typed("go", 1),
+        assistant_text("first part is here", 2),
+        item,
+        assistant_text("third part is here", 4),
+    ];
+    check(
+        &[
+            user("go"),
+            answer("first part is here"),
+            answer("third part is here"),
+        ],
+        &lines,
+    )
+}
+
+#[test]
+fn the_interrupt_placeholder_prompts_are_never_drawn_so_they_are_not_missing() {
+    // The screen draws `⎿ Interrupted · What should Claude do instead?` for them (ADR 8).
+    for text in [
+        "[Request interrupted by user]",
+        "[Request interrupted by user for tool use]",
+    ] {
+        let r = between_two_answers(typed(text, 3));
+        assert_eq!(r.missing, 0, "{text}: {:?}", r.problems);
+    }
+    // A real prompt that only quotes one is still missing.
+    let r = between_two_answers(typed("[Request interrupted by user] please go on", 3));
+    assert_eq!(r.missing, 1, "{:?}", r.problems);
+}
+
+#[test]
+fn a_no_response_answer_and_the_spend_limit_text_are_not_missing() {
+    // Never drawn as an assistant row: `No response requested.` is in no recording, the spend
+    // limit text is the text of the tool turn's result row (ADR 8).
+    for text in [
+        "No response requested.",
+        "You've hit your individual spend limit · run /usage-credits to ask your admin",
+    ] {
+        let r = between_two_answers(assistant_text(text, 3));
+        assert_eq!(r.missing, 0, "{text}: {:?}", r.problems);
+    }
+    // A real answer that starts alike is still missing.
+    let r = between_two_answers(assistant_text(
+        "No response requested from you, but here is the plan",
+        3,
+    ));
+    assert_eq!(r.missing, 1, "{:?}", r.problems);
+}
+
+#[test]
+fn the_quoted_query_under_a_calling_row_is_an_argument_of_a_call() {
+    let lines = [
+        typed("go", 1),
+        tool_use(
+            "m1",
+            "mcp__claude_ai_Datadog_2__search_logs",
+            json!({"query": "kube_namespace:bifrost -\"request completed\""}),
+            2,
+        ),
+        tool_result("m1", 3),
+    ];
+    let shown = |under: &str| {
+        check(
+            &[
+                user("go"),
+                tool(&format!("Calling Datadog (2)…\n⎿  {under}")),
+            ],
+            &lines,
+        )
+    };
+    let r = shown("\"kube_namespace:bifrost -\"request completed\"\"");
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    assert_eq!(
+        shown("\"kube_namespace:other -\"request completed\"\"").wrong,
+        1
+    );
+    assert_eq!(shown("\"something never asked\"").wrong, 1);
+}
+
+#[test]
+fn an_item_stamped_after_the_recording_ended_is_not_missing() {
+    // A foreign or later session in the chain: its messages lie after the end of the recording.
+    let lines = [
+        typed("go", 1),
+        assistant_text("first part is here", 2),
+        typed("typed an hour after the recording", 4000),
+        assistant_text("third part is here", 5),
+    ];
+    let r = check(
+        &[
+            user("go"),
+            answer("first part is here"),
+            answer("third part is here"),
+        ],
+        &lines,
+    );
+    assert_eq!(r.missing, 0, "{:?}", r.problems);
+}
+
+fn ask_lines() -> Vec<String> {
+    vec![
+        typed("go", 1),
+        tool_use(
+            "q1",
+            "AskUserQuestion",
+            json!({"questions": [
+                {"question": "Crypto dependency: what do you want?", "header": "Crypto", "multiSelect": false,
+                 "options": [{"label": "Own STREAM layer (Recommended)", "description": "d"}, {"label": "Keep as is", "description": "e"}]},
+                {"question": "Push when (markers, optimize)?", "header": "Push", "multiSelect": false,
+                 "options": [{"label": "Next recording", "description": "d"}, {"label": "Only manual", "description": "e"}]}
+            ]}),
+            2,
+        ),
+        tool_result_text("q1", "User declined to answer questions", 3),
+    ]
+}
+
+#[test]
+fn a_declined_question_row_pairs_by_its_questions_and_option_labels() {
+    let shown = |row: &str| check(&[user("go"), tool(row)], &ask_lines());
+    let full = "User declined to answer questions\n⎿  · Crypto dependency: what do you want? (Own STREAM layer (Recommended) / Keep as is)\n   · Push when (markers, optimize)? (Next recording /\n   Only manual)";
+    let r = shown(full);
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    // Another question, another option, a missing question, an extra one.
+    assert_eq!(
+        shown(&full.replace("Keep as is", "Keep it")).wrong,
+        1,
+        "option"
+    );
+    assert_eq!(
+        shown(&full.replace("Crypto dependency", "Hash dependency")).wrong,
+        1,
+        "question"
+    );
+    let one = "User declined to answer questions\n⎿  · Crypto dependency: what do you want? (Own STREAM layer (Recommended) / Keep as is)";
+    assert_eq!(shown(one).wrong, 1, "fewer questions");
+    let more = format!("{full}\n   · Invented? (A / B)");
+    assert_eq!(shown(&more).wrong, 1, "more questions");
+}
+
+fn agent_lines() -> Vec<String> {
+    let agent = |id: &str, desc: &str, ty: &str, secs: i64| {
+        tool_use(
+            id,
+            "Agent",
+            json!({"description": desc, "subagent_type": ty, "prompt": "x"}),
+            secs,
+        )
+    };
+    vec![
+        typed("go", 1),
+        agent("a1", "Stage 1 codec module", "implementer", 2),
+        agent("a2", "Stage 2 config v4", "implementer", 3),
+        agent("a3", "Pair review gzip batch", "reviewer-pair", 4),
+        tool_result("a1", 5),
+        tool_result("a2", 5),
+        tool_result("a3", 5),
+    ]
+}
+
+#[test]
+fn an_agent_tree_row_pairs_with_the_agent_calls_it_lists() {
+    let shown = |row: &str| check(&[user("go"), tool(row)], &agent_lines());
+    let running = "Running 2 implementer agents…\n ├ Stage 1 codec module · 0 tool uses\n │ ⎿  Initializing…\n └ Stage 2 config v4 · 0 tool uses\n   ⎿  Initializing…";
+    let r = shown(running);
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    // Mixed types name each agent as `type (description)`.
+    let mixed = "Running 2 agents…\n ├ implementer (Stage 2 config v4)\n └ reviewer-pair (Pair review gzip batch) · 0 tool uses\n   ⎿  Initializing…";
+    let r = check(
+        &[user("go"), tool(mixed)],
+        &[
+            agent_lines()[0].clone(),
+            agent_lines()[2].clone(),
+            agent_lines()[3].clone(),
+            agent_lines()[4].clone(),
+            agent_lines()[5].clone(),
+            agent_lines()[6].clone(),
+        ],
+    );
+    assert_eq!(r.wrong, 0, "{}\n{:?}", r.line(), r.problems);
+    // The finished form.
+    let done = "2 implementer agents finished\n ├ Stage 1 codec module · 0 tool uses\n │ ⎿  Done\n └ Stage 2 config v4 · 0 tool uses\n   ⎿  Done";
+    assert!(shown(done).ok());
+    // Wrong count, wrong description, wrong type.
+    assert_eq!(
+        shown(&running.replace("Running 2", "Running 3")).wrong,
+        1,
+        "count"
+    );
+    assert_eq!(
+        shown(&running.replace("Stage 2 config v4", "Stage 9 invented")).wrong,
+        1,
+        "description"
+    );
+    assert_eq!(
+        shown(&mixed.replace("reviewer-pair (", "writer (")).wrong,
+        1,
+        "type"
+    );
+}
+
+#[test]
+fn an_agent_tree_row_without_listed_agents_pairs_with_nothing() {
+    let shown = |row: &str| check(&[user("go"), tool(row)], &agent_lines());
+    assert_eq!(shown("0 agents finished").wrong, 1, "zero agents");
+    assert_eq!(shown("Running 0 agents…").wrong, 1, "zero agents running");
+    // The head says 2, the tree lists 1.
+    let short =
+        "Running 2 implementer agents…\n └ Stage 1 codec module · 0 tool uses\n   ⎿  Initializing…";
+    assert_eq!(shown(short).wrong, 1, "listed differs from N");
+}
+
+#[test]
+fn an_agent_tree_head_names_the_type_of_every_call() {
+    // The calls are reviewer-pair, the head says implementer.
+    let calls = [
+        typed("go", 1),
+        tool_use(
+            "a1",
+            "Agent",
+            json!({"description": "Pair review one", "subagent_type": "reviewer-pair"}),
+            2,
+        ),
+        tool_use(
+            "a2",
+            "Agent",
+            json!({"description": "Pair review two", "subagent_type": "reviewer-pair"}),
+            3,
+        ),
+    ];
+    let row = |head: &str| {
+        format!("{head}\n ├ Pair review one · 0 tool uses\n └ Pair review two · 0 tool uses\n   ⎿  Initializing…")
+    };
+    let shown = |head: &str| check(&[user("go"), tool(&row(head))], &calls);
+    assert_eq!(shown("Running 2 implementer agents…").wrong, 1);
+    assert!(shown("Running 2 reviewer-pair agents…").ok());
+    assert!(shown("Running 2 agents…").ok());
+}
+
+#[test]
+fn a_declined_question_compares_the_spacing_inside_an_option() {
+    let shown = |opt: &str| {
+        let row = format!("User declined to answer questions\n⎿  · Crypto dependency: what do you want? ({opt} / Keep as is)");
+        check(&[user("go"), tool(&row)], &ask_lines_one())
+    };
+    assert!(shown("Own STREAM layer (Recommended)").ok());
+    assert_eq!(
+        shown("OwnSTREAM layer (Recommended)").wrong,
+        1,
+        "space removed"
+    );
+    assert_eq!(
+        shown("Own STREAMlayer (Recommended)").wrong,
+        1,
+        "space removed"
+    );
+}
+
+fn ask_lines_one() -> Vec<String> {
+    vec![
+        typed("go", 1),
+        tool_use(
+            "q1",
+            "AskUserQuestion",
+            json!({"questions": [{"question": "Crypto dependency: what do you want?", "header": "C", "multiSelect": false,
+                "options": [{"label": "Own STREAM layer (Recommended)", "description": "d"}, {"label": "Keep as is", "description": "e"}]}]}),
+            2,
+        ),
+    ]
+}
+
+fn gap_text(text: &str) -> Entry {
+    Entry::unclassified(0, 0, text)
+}
+
+#[test]
+fn a_gap_that_is_an_earlier_version_of_a_later_turn_is_no_duplicate() {
+    // Decision 52: the gap holds the start of the answer, the turn the whole of it, one transcript item.
+    let lines = [
+        typed("go", 1),
+        assistant_text("The deploy finished and all checks are green now.", 2),
+    ];
+    let r = check(
+        &[
+            user("go"),
+            gap_text("The deploy finished and all"),
+            answer("The deploy finished and all checks are green now."),
+        ],
+        &lines,
+    );
+    assert_eq!(r.duplicates, 0, "{:?}", r.problems);
+    assert_eq!(r.earlier_version_gaps, 1);
+}
+
+#[test]
+fn gap_with_different_text_is_duplicate() {
+    let lines = [
+        typed("go", 1),
+        assistant_text("The deploy finished and all checks are green.", 2),
+    ];
+    // Same words in a different order are no prefix, it is a copy of the turn.
+    let r = check(
+        &[
+            user("go"),
+            gap_text("deploy The finished and all checks"),
+            answer("The deploy finished and all checks are green."),
+        ],
+        &lines,
+    );
+    assert_eq!(r.earlier_version_gaps, 0, "{:?}", r.problems);
+}
+
+#[test]
+fn user_prompt_prefix_gap_is_duplicate() {
+    let lines = [typed("please fix the failing test in the parser", 1)];
+    let r = check(
+        &[
+            gap_text("please fix the failing"),
+            user("please fix the failing test in the parser"),
+        ],
+        &lines,
+    );
+    // A prompt is never counted as an earlier version, and a prefix of it pairs with nothing.
+    assert_eq!((r.earlier_version_gaps, r.queued_preview_gaps), (0, 0));
+}
+
+#[test]
+fn prefix_gap_after_its_turn_is_duplicate() {
+    let lines = [
+        typed("go", 1),
+        assistant_text("The deploy finished and all checks are green now.", 2),
+    ];
+    let r = check(
+        &[
+            user("go"),
+            answer("The deploy finished and all checks are green now."),
+            gap_text("The deploy finished and all"),
+        ],
+        &lines,
+    );
+    assert_eq!(r.earlier_version_gaps, 0);
+    assert_eq!(r.duplicates, 1, "{:?}", r.problems);
+}
+
+#[test]
+fn prefix_gap_of_other_item_is_duplicate() {
+    // The gap is the start of a different transcript item, it is no version of this turn.
+    let lines = [
+        typed("go", 1),
+        assistant_text("The deploy finished and all checks are green now.", 2),
+        assistant_text("The deploy finished and all tests ran twice.", 3),
+    ];
+    let r = check(
+        &[
+            user("go"),
+            gap_text("The deploy finished and all tests"),
+            answer("The deploy finished and all checks are green now."),
+        ],
+        &lines,
+    );
+    assert_eq!(r.earlier_version_gaps, 0, "{:?}", r.problems);
+}
+
+#[test]
+fn a_queue_preview_gap_equal_to_a_later_user_turn_is_no_duplicate() {
+    // Decision 54.
+    let lines = [typed("go", 1), typed("do the other thing too", 2)];
+    let r = check(
+        &[
+            user("go"),
+            gap_text("do the other thing too").queue_preview(),
+            user("do the other thing too"),
+        ],
+        &lines,
+    );
+    assert_eq!(r.duplicates, 0, "{:?}", r.problems);
+    assert_eq!(r.queued_preview_gaps, 1);
+    // The same gap without the converter's mark is a duplicate of the turn.
+    let plain = check(
+        &[
+            user("go"),
+            gap_text("do the other thing too"),
+            user("do the other thing too"),
+        ],
+        &lines,
+    );
+    assert_eq!(plain.queued_preview_gaps, 0);
+    assert_eq!(plain.duplicates, 1, "{:?}", plain.problems);
+}
+
+#[test]
+fn a_preview_gap_with_other_text_or_after_its_turn_is_a_duplicate() {
+    let lines = [typed("go", 1), typed("do the other thing too", 2)];
+    let after = check(
+        &[
+            user("go"),
+            user("do the other thing too"),
+            gap_text("do the other thing too"),
+        ],
+        &lines,
+    );
+    assert_eq!(after.queued_preview_gaps, 0);
+    assert_eq!(after.duplicates, 1, "{:?}", after.problems);
+}
+
+#[test]
+fn an_own_bash_row_whose_command_spans_rows_is_compared_over_all_its_rows() {
+    // A heredoc: the head of the row is the first rows of the command, cut with `…`.
+    let lines = [
+        typed("go", 1),
+        bash(
+            "b1",
+            "python3 - <<'EOF'\np='a.py'; s=open(p).read()\nprint(s)\nEOF",
+            2,
+        ),
+        tool_result("b1", 3),
+        bash(
+            "b2",
+            "python3 - <<'EOF'\np='b.py'; s=open(p).read()\nprint(s)\nEOF",
+            4,
+        ),
+        tool_result("b2", 5),
+    ];
+    let shown = |name: &str| {
+        let row = format!("Bash(python3 - <<'EOF'\n    p='{name}'; s=open(p).read()…)\n⎿  3 lines");
+        check(&[user("go"), tool(&row)], &lines)
+    };
+    let r = shown("b.py");
+    assert_eq!((r.wrong, r.duplicates), (0, 0), "{:?}", r.problems);
+    // The second row of the head decides: a file no call names is wrong.
+    assert_eq!(shown("c.py").wrong, 1);
+    // And the first row alone no longer pairs the row with every heredoc call.
+    let both = check(
+        &[
+            user("go"),
+            tool("Bash(python3 - <<'EOF'\n    p='b.py'; s=open(p).read()…)\n⎿  x"),
+            tool("Bash(python3 - <<'EOF'\n    p='a.py'; s=open(p).read()…)\n⎿  y"),
+        ],
+        &lines,
+    );
+    assert_eq!(
+        both.wrong + both.duplicates,
+        1,
+        "{}\n{:?}",
+        both.line(),
+        both.problems
+    );
+}
+
+#[test]
+fn a_row_break_inside_a_long_token_of_a_head_is_a_space_or_nothing() {
+    let lines = [
+        typed("go", 1),
+        bash("b1", "f=/tmp/wf_848e211c-3f9/agent-a8f.jsonl; cat $f", 2),
+        tool_result("b1", 3),
+    ];
+    let shown = |head: &str| check(&[user("go"), tool(&format!("Bash({head})\n⎿  x"))], &lines);
+    // Wrapped in the middle of the token, and at the space.
+    assert!(shown("f=/tmp/wf_848e21\n     1c-3f9/agent-a8f.jsonl; cat $f").ok());
+    assert!(shown("f=/tmp/wf_848e211c-3f9/agent-a8f.jsonl;\n     cat $f").ok());
+    // A changed character is not a row break.
+    assert_eq!(
+        shown("f=/tmp/wf_848e21\n     2c-3f9/agent-a8f.jsonl; cat $f").wrong,
+        1
+    );
+}
+
+#[test]
+fn each_row_break_of_a_head_is_a_space_or_nothing_on_its_own() {
+    let lines = [
+        typed("go", 1),
+        bash("b1", "glab-cf projects/x/merge_requests/30 -X PUT -F description=@$HOME/prod-storm/mr-large-upload.md", 2),
+        tool_result("b1", 3),
+    ];
+    // One break at a space, the next one inside a token.
+    let head = "glab-cf projects/x/merge_requests/30 -X\n     PUT -F description=@$HOME/prod-storm/\n     mr-large-uplo…";
+    let r = check(
+        &[user("go"), tool(&format!("Bash({head})\n⎿  updated"))],
+        &lines,
+    );
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+}
+
+fn xorshift(seed: &mut u64, m: u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed % m
+}
+
+/// Rows of 1 to 3 of the pending calls, as the screen folds them.
+fn flush_rows(
+    seed: &mut u64,
+    pending: &mut usize,
+    rows: &mut Vec<Entry>,
+    group_rows: &mut Vec<usize>,
+) {
+    while *pending > 0 {
+        let c = (1 + xorshift(seed, 3) as usize).min(*pending);
+        group_rows.push(rows.len());
+        rows.push(tool(&format!(
+            "Ran {c} shell command{}",
+            if c == 1 { "" } else { "s" }
+        )));
+        *pending -= c;
+    }
+}
+
+/// A random story of answers, shell calls and background notices, and the screen that draws it in
+/// order: rows of 1 to 3 calls, a notice row where the notice ends, an answer row per answer.
+fn random_story(seed: &mut u64) -> (Vec<String>, Vec<Entry>, Vec<usize>) {
+    let mut lines = vec![typed("go", 1)];
+    let mut rows = vec![user("go")];
+    let mut group_rows: Vec<usize> = Vec::new();
+    let mut pending = 0usize;
+    let (mut calls, mut texts, mut notes) = (0, 0, 0);
+    let steps = 6 + xorshift(seed, 8) as usize;
+    for i in 0..=steps {
+        let kind = if i == 0 || i == steps {
+            0
+        } else {
+            xorshift(seed, 10)
+        };
+        let t = 10 + i as i64;
+        if kind < 2 {
+            flush_rows(seed, &mut pending, &mut rows, &mut group_rows);
+            texts += 1;
+            lines.push(assistant_text(&format!("Part number {texts} here."), t));
+            rows.push(answer(&format!("Part number {texts} here.")));
+        } else if kind < 8 {
+            calls += 1;
+            lines.push(bash(&format!("b{calls}"), &format!("make {calls}"), t));
+            lines.push(tool_result(&format!("b{calls}"), t));
+            pending += 1;
+        } else {
+            flush_rows(seed, &mut pending, &mut rows, &mut group_rows);
+            notes += 1;
+            lines.push(notification(
+                &format!("Background command \"Job {notes}\" completed (exit code 0)"),
+                t,
+            ));
+            rows.push(tool(&format!(
+                "Background command \"Job {notes}\"\ncompleted (exit code 0)"
+            )));
+        }
+    }
+    (lines, rows, group_rows)
+}
+
+#[test]
+fn a_screen_that_draws_the_story_in_order_is_right_and_any_change_to_its_group_rows_is_wrong() {
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    for case in 0..600 {
+        let (lines, rows, group_rows) = random_story(&mut seed);
+        let r = check(&rows, &lines);
+        assert!(
+            r.ok(),
+            "case {case}: {:?}\\n{:?}",
+            r.problems,
+            rows.iter()
+                .map(|e| e
+                    .text()
+                    .unwrap_or_default()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string())
+                .collect::<Vec<_>>()
+        );
+        // Every group row in turn: one row too many before it, the row gone, its count one too
+        // high and, for a row of two or more, one too low. None may pass.
+        for &at in &group_rows {
+            let count = rows[at]
+                .text()
+                .unwrap_or_default()
+                .split(' ')
+                .nth(1)
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(1);
+            let ran = |c: usize| {
+                tool(&format!(
+                    "Ran {c} shell command{}",
+                    if c == 1 { "" } else { "s" }
+                ))
+            };
+            let mut more = rows.clone();
+            more.insert(at, ran(1));
+            assert!(
+                !check(&more, &lines).ok(),
+                "case {case}: an extra row before {at} passed"
+            );
+            let mut fewer = rows.clone();
+            fewer.remove(at);
+            assert!(
+                !check(&fewer, &lines).ok(),
+                "case {case}: row {at} gone passed"
+            );
+            let mut higher = rows.clone();
+            higher[at] = ran(count + 1);
+            assert!(
+                !check(&higher, &lines).ok(),
+                "case {case}: row {at} one too high passed"
+            );
+            if count > 1 {
+                let mut lower = rows.clone();
+                lower[at] = ran(count - 1);
+                assert!(
+                    !check(&lower, &lines).ok(),
+                    "case {case}: row {at} one too low passed"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_message_with_an_image_block_is_a_typed_message() {
+    // Measured on 0to19ot: the text block and the image block are one message, it was dropped.
+    let lines = [
+        typed_with_image(
+            "which token i dont see where i create a new one? [Image #2]",
+            1,
+        ),
+        typed_with_image("[Image #3]", 2),
+    ];
+    let r = check(
+        &[
+            user("which token i dont see where i create a new one? [Image #2]"),
+            user("[Image #3]"),
+        ],
+        &lines,
+    );
+    assert!(r.ok(), "{:?}", r.problems);
+}
+
+#[test]
+fn an_image_placeholder_row_pairs_with_the_message_that_holds_it_not_with_any() {
+    let lines = [typed("first thing", 1), typed("last thing", 2)];
+    let r = check(&[user("first thing"), user("[Image #2]")], &lines);
+    assert_eq!(r.wrong, 1, "{:?}", r.problems);
+}
+
+#[test]
+fn the_space_around_an_image_placeholder_may_differ_on_screen() {
+    let lines = [typed_with_image(
+        "same goes for the buttons [Image #3] it a mess",
+        1,
+    )];
+    let r = check(
+        &[user("same goes for the buttons[Image #3] it a mess")],
+        &lines,
+    );
+    assert!(r.ok(), "{:?}", r.problems);
+}
+
+#[test]
+fn a_long_token_wrapped_at_the_screen_width_joins_with_or_without_the_space() {
+    // Catalogue C11: the row break inside `client_id` is drawn as a break, the join added a space.
+    let lines = [typed("open the page with client_id=5 and read it", 1)];
+    let wrapped = check(
+        &[user("open the page with client_\nid=5 and read it")],
+        &lines,
+    );
+    assert!(wrapped.ok(), "{:?}", wrapped.problems);
+    let spaced = check(
+        &[user("open the page with\nclient_id=5 and read it")],
+        &lines,
+    );
+    assert!(spaced.ok(), "{:?}", spaced.problems);
+    // Only at a break: a space inside a row is a difference.
+    let inside = check(
+        &[user("open the page with client_ id=5 and read it")],
+        &lines,
+    );
+    assert_eq!(inside.wrong, 1, "{:?}", inside.problems);
+    // And only a join, other letters are a different text.
+    let other = check(
+        &[user("open the page with client_\nxd=5 and read it")],
+        &lines,
+    );
+    assert_eq!(other.wrong, 1, "{:?}", other.problems);
+}
+
+#[test]
+fn a_slash_command_entry_that_starts_with_the_message_tag_is_typed() {
+    // Catalogue C14, measured on 0to8p4v: `<command-message>caveman</command-message>` comes first.
+    let content = "<command-message>caveman</command-message>\n<command-name>/caveman</command-name>\n<command-args>keep it caveman</command-args>";
+    let lines = [typed("go", 1), typed(content, 2)];
+    let r = check(&[user("go"), user("/caveman keep it caveman")], &lines);
+    assert!(r.ok(), "{:?}", r.problems);
+}
+
+#[test]
+fn a_raw_teammate_message_with_rows_after_the_ellipsis_still_pairs_by_its_first_row() {
+    let body = "Another Claude session sent a message:\n<teammate-message teammate_id=\"writer-text\" color=\"purple\">\n{\"type\":\"idle_notification\",\"from\":\"writer-text\",\"idleReason\":\"available\"}\n</teammate-message>";
+    let lines = [typed("go", 1), typed(body, 2)];
+    let drawn = "Another Claude session sent a message: <teammate-message teammate_id=\"writer-text\" color=\"purple\"> {\"type\":\"idle_notification\",\"from\":\"writer-text\"…\ntests. In both, each side had only added code";
+    let r = check(&[user("go"), user(drawn)], &lines);
+    assert!(r.ok(), "{:?}", r.problems);
+}

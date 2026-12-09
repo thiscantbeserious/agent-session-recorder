@@ -36,22 +36,23 @@ For more information, see: https://github.com/thiscantbeserious/agent-session-re
 Usage: agr <COMMAND>
 
 Commands:
-  record    Start recording a session
-  status    Show storage statistics
-  cleanup   Interactive cleanup of old sessions
-  list      List recorded sessions [aliases: ls]
-  compress  Compress plain sessions to .cast.gz
-  analyze   Analyze a recording with AI
-  play      Play a recording with the native player
-  copy      Copy a recording to the clipboard
-  marker    Manage markers in cast files
-  agents    Manage configured agents
-  config    Configuration management
-  shell     Manage shell integration
-  update    Update agr to the latest GitHub release
-  sync      Sync encrypted sessions to a remote (secret gists)
-  optimize  Optimize asciicast recordings (removes silence)
-  help      Print this message or the help of the given subcommand(s)
+  record      Start recording a session
+  status      Show storage statistics
+  cleanup     Interactive cleanup of old sessions
+  list        List recorded sessions [aliases: ls]
+  compress    Compress plain sessions to .cast.gz
+  analyze     Analyze a recording with AI
+  play        Play a recording with the native player
+  copy        Copy a recording to the clipboard
+  marker      Manage markers in cast files
+  agents      Manage configured agents
+  config      Configuration management
+  shell       Manage shell integration
+  update      Update agr to the latest GitHub release
+  sync        Sync encrypted sessions to a remote (secret gists)
+  optimize    Optimize asciicast recordings (removes silence)
+  transcript  Print the conversation of a Claude Code recording as JSONL turns
+  help        Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help

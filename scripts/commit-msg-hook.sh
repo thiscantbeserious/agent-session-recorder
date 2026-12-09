@@ -20,6 +20,7 @@ SRC_SCOPES=(
     "recording"
     "shell"
     "storage"
+    "transcript"
 )
 
 # Meta scopes (not in src/ but valid for certain commits)

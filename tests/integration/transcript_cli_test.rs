@@ -1,0 +1,563 @@
+//! Integration tests for `agr transcript`: output, files, failures and the golden outputs.
+
+use crate::helpers::claude_cast::*;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use tempfile::TempDir;
+
+struct Run {
+    out: Output,
+}
+
+impl Run {
+    fn stdout(&self) -> String {
+        String::from_utf8_lossy(&self.out.stdout).to_string()
+    }
+
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.out.stderr).to_string()
+    }
+
+    fn code(&self) -> i32 {
+        self.out.status.code().unwrap_or(-1)
+    }
+}
+
+fn agr(home: &Path, args: &[&str]) -> Run {
+    let out = Command::new(env!("CARGO_BIN_EXE_agr"))
+        .arg("transcript")
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    Run { out }
+}
+
+fn inline_cast() -> Cast {
+    let mut cast = Cast::new(40, 8);
+    cast.out(1.0, user("list the files"));
+    cast.out(1.0, tool_collapsed("Read(a)", "Read 3 files"));
+    cast.out(1.0, answer("Three files."));
+    cast.out(1.0, footer(40));
+    cast
+}
+
+fn fullscreen_cast() -> Cast {
+    let mut cast = Cast::new(40, 12);
+    cast.out(0.1, "\x1b[?1049h");
+    let page = |parts: &[String]| frame(40, 12, &rows(parts));
+    cast.out(1.0, page(&[user("list the files")]));
+    cast.out(
+        1.0,
+        page(&[
+            user("list the files"),
+            tool_collapsed("Read(a)", "Read 3 files"),
+        ]),
+    );
+    let all = [
+        user("list the files"),
+        tool_collapsed("Read(a)", "Read 3 files"),
+        answer("Three files."),
+    ];
+    cast.out(1.0, page(&all));
+    cast
+}
+
+fn sha(path: &Path) -> String {
+    format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
+}
+
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+fn one_line(text: &str) -> bool {
+    text.lines().count() == 1 && text.ends_with('\n')
+}
+
+#[test]
+fn golden_inline() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "inline.cast");
+    let run = agr(dir.path(), &[file.to_str().unwrap()]);
+    assert_eq!(run.code(), 0, "{}", run.stderr());
+    insta::assert_snapshot!("golden_inline", run.stdout());
+}
+
+#[test]
+fn golden_fullscreen() {
+    let dir = TempDir::new().unwrap();
+    let file = fullscreen_cast().write(dir.path(), "fullscreen.cast");
+    let run = agr(dir.path(), &[file.to_str().unwrap()]);
+    assert_eq!(run.code(), 0, "{}", run.stderr());
+    insta::assert_snapshot!("golden_fullscreen", run.stdout());
+}
+
+#[test]
+fn two_runs_byte_identical() {
+    let dir = TempDir::new().unwrap();
+    let file = fullscreen_cast().write(dir.path(), "a.cast.gz");
+    let first = agr(dir.path(), &[file.to_str().unwrap()]);
+    let second = agr(dir.path(), &[file.to_str().unwrap()]);
+    assert_eq!(first.out.stdout, second.out.stdout);
+    assert!(!first.out.stdout.is_empty());
+}
+
+#[test]
+fn output_flag_writes_only_that_file() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let before = listing(dir.path());
+    let out = dir.path().join("turns.jsonl");
+    let run = agr(
+        dir.path(),
+        &[file.to_str().unwrap(), "--output", out.to_str().unwrap()],
+    );
+    assert_eq!(run.code(), 0, "{}", run.stderr());
+    assert_eq!(run.stdout(), "");
+    let mut want = before;
+    want.push("turns.jsonl".into());
+    want.sort();
+    assert_eq!(listing(dir.path()), want);
+    assert!(std::fs::read_to_string(out)
+        .unwrap()
+        .contains("\"role\":\"user\""));
+}
+
+#[test]
+fn input_unchanged() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast.gz");
+    let before = sha(&file);
+    agr(dir.path(), &[file.to_str().unwrap()]);
+    assert_eq!(sha(&file), before);
+}
+
+#[test]
+fn refuses_output_over_input() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let before = sha(&file);
+    let path = file.to_str().unwrap();
+    let run = agr(dir.path(), &[path, "--output", path]);
+    assert_eq!(run.code(), 1);
+    assert_eq!(
+        run.stderr(),
+        format!("refusing to write over the recording {path}\n")
+    );
+    assert_eq!(run.stdout(), "");
+    assert_eq!(sha(&file), before);
+}
+
+fn assert_fails(run: &Run, message: &str) {
+    assert_eq!(run.code(), 1, "{}", run.stderr());
+    assert!(one_line(&run.stderr()), "{:?}", run.stderr());
+    assert!(run.stderr().contains(message), "{:?}", run.stderr());
+    assert_eq!(run.stdout(), "");
+}
+
+#[test]
+fn not_v3_exits_1_one_line() {
+    let dir = TempDir::new().unwrap();
+    let file: PathBuf = dir.path().join("old.cast");
+    std::fs::write(
+        &file,
+        "{\"version\": 2, \"width\": 80, \"height\": 24}\n[0.1, \"o\", \"x\"]\n",
+    )
+    .unwrap();
+    let run = agr(dir.path(), &[file.to_str().unwrap()]);
+    assert_fails(&run, file.to_str().unwrap());
+}
+
+#[test]
+fn codex_recording_exits_1() {
+    let dir = TempDir::new().unwrap();
+    let mut cast = Cast::new(40, 8).command("codex");
+    cast.out(1.0, user("hi"));
+    let file = cast.write(dir.path(), "codex.cast");
+    let run = agr(dir.path(), &[file.to_str().unwrap()]);
+    assert_fails(&run, "supports Claude Code recordings only");
+}
+
+#[test]
+fn no_markers_exits_1() {
+    let dir = TempDir::new().unwrap();
+    let mut cast = Cast::new(40, 8);
+    cast.out(1.0, "plain text\r\n");
+    let file = cast.write(dir.path(), "plain.cast");
+    let run = agr(dir.path(), &[file.to_str().unwrap()]);
+    assert_fails(&run, "no Claude Code turns found");
+}
+
+#[test]
+fn newer_version_prints_note_and_succeeds() {
+    let dir = TempDir::new().unwrap();
+    let mut cast = Cast::new(40, 12);
+    cast.out(0.5, banner("2.1.999"));
+    cast.out(1.0, user("hello"));
+    cast.out(1.0, answer("Hi."));
+    cast.out(1.0, footer(40));
+    let file = cast.write(dir.path(), "new.cast");
+    let run = agr(dir.path(), &[file.to_str().unwrap()]);
+    assert_eq!(run.code(), 0, "{}", run.stderr());
+    assert!(one_line(&run.stderr()), "{:?}", run.stderr());
+    assert!(run.stderr().contains("v2.1.999") && run.stderr().contains("best effort"));
+    assert!(run.stdout().contains("\"role\":\"assistant\""));
+}
+
+#[test]
+fn a_tested_version_prints_no_note() {
+    let dir = TempDir::new().unwrap();
+    let mut cast = Cast::new(40, 12);
+    cast.out(0.5, banner("2.1.322"));
+    cast.out(1.0, user("hello"));
+    cast.out(1.0, answer("Hi."));
+    cast.out(1.0, footer(40));
+    let file = cast.write(dir.path(), "tested.cast");
+    let run = agr(dir.path(), &[file.to_str().unwrap()]);
+    assert_eq!(run.code(), 0);
+    assert_eq!(run.stderr(), "");
+}
+
+/// A transcript for `inline_cast`, its messages stamped from the cast header timestamp.
+fn transcript_for(dir: &Path, answer_text: &str) -> PathBuf {
+    let start = 1_700_000_000_i64 * 1000;
+    let stamp = |secs: i64| {
+        chrono::DateTime::from_timestamp_millis(start + secs * 1000)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string()
+    };
+    let user = serde_json::json!({"type": "user", "isSidechain": false, "timestamp": stamp(1),
+        "message": {"role": "user", "content": "list the files"}});
+    let tool = serde_json::json!({"type": "assistant", "isSidechain": false, "timestamp": stamp(2),
+        "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a"}}]}});
+    let result = serde_json::json!({"type": "user", "isSidechain": false, "timestamp": stamp(2),
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}});
+    let text = serde_json::json!({"type": "assistant", "isSidechain": false, "timestamp": stamp(3),
+        "message": {"role": "assistant", "content": [{"type": "text", "text": answer_text}]}});
+    let path = dir.join("session.jsonl");
+    let lines: Vec<String> = [user, tool, result, text]
+        .iter()
+        .map(|v| v.to_string())
+        .collect();
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    path
+}
+
+#[test]
+fn check_prints_the_report_and_exits_0_when_every_turn_matches() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let transcript = transcript_for(dir.path(), "Three files.");
+    let run = agr(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--check",
+            transcript.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code(), 0, "{}", run.stderr());
+    assert!(
+        run.stderr()
+            .starts_with("check: prompts 1/1 answers 1/1 tools 1/1 wrong 0"),
+        "{}",
+        run.stderr()
+    );
+    assert!(run.stdout().contains("\"role\":\"user\""));
+}
+
+#[test]
+fn check_exits_1_on_a_wrong_turn() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let transcript = transcript_for(dir.path(), "Nothing like it.");
+    let run = agr(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--check",
+            transcript.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code(), 1);
+    assert!(run.stderr().contains("wrong 1"), "{}", run.stderr());
+    assert!(
+        run.stderr().contains("no match: Assistant"),
+        "each problem is listed: {}",
+        run.stderr()
+    );
+    assert!(
+        run.stdout().contains("\"role\":\"assistant\""),
+        "the turns are still printed"
+    );
+}
+
+#[test]
+fn check_with_a_missing_transcript_fails_in_one_line() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let run = agr(
+        dir.path(),
+        &[file.to_str().unwrap(), "--check", "/nonexistent/x.jsonl"],
+    );
+    assert_fails(&run, "/nonexistent/x.jsonl");
+}
+
+/// Decision 42: `--check` given several times is one session chain in the order given.
+#[test]
+fn check_given_twice_reads_the_files_as_one_chain() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let whole = std::fs::read_to_string(transcript_for(dir.path(), "Three files.")).unwrap();
+    let lines: Vec<&str> = whole.lines().collect();
+    let (first, second) = (dir.path().join("a.jsonl"), dir.path().join("b.jsonl"));
+    std::fs::write(&first, lines[..3].join("\n") + "\n").unwrap();
+    std::fs::write(&second, lines[3..].join("\n") + "\n").unwrap();
+    let run = agr(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--check",
+            first.to_str().unwrap(),
+            "--check",
+            second.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code(), 0, "{}", run.stderr());
+    assert!(
+        run.stderr()
+            .starts_with("check: prompts 1/1 answers 1/1 tools 1/1 wrong 0"),
+        "{}",
+        run.stderr()
+    );
+    // One file of the chain missing fails in one line, before anything is printed.
+    let run = agr(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--check",
+            first.to_str().unwrap(),
+            "--check",
+            "/nonexistent/x.jsonl",
+        ],
+    );
+    assert_eq!(run.code(), 1);
+    assert!(run.stderr().contains("cannot read /nonexistent/x.jsonl"));
+}
+
+#[test]
+fn debug_unshown_writes_a_side_file_and_leaves_the_turns_identical() {
+    let dir = TempDir::new().unwrap();
+    let file = fullscreen_cast().write(dir.path(), "d.cast");
+    let plain = agr(dir.path(), &[file.to_str().unwrap()]);
+    let side = dir.path().join("unshown.jsonl");
+    let run = agr(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--debug-unshown",
+            side.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code(), 0, "{}", run.stderr());
+    assert_eq!(run.out.stdout, plain.out.stdout);
+    let text = std::fs::read_to_string(&side).unwrap();
+    text.lines()
+        .for_each(|l| assert!(l.starts_with('{') && l.contains("\"rule\""), "{l}"));
+}
+
+#[test]
+fn refuses_debug_unshown_over_input() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let before = sha(&file);
+    let path = file.to_str().unwrap();
+    let run = agr(dir.path(), &[path, "--debug-unshown", path]);
+    assert_eq!(run.code(), 1);
+    assert_eq!(
+        run.stderr(),
+        format!("refusing to write the debug listing over the recording {path}\n")
+    );
+    assert_eq!(sha(&file), before);
+}
+
+#[test]
+fn refuses_debug_unshown_over_output() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let out = dir.path().join("turns.jsonl");
+    std::fs::write(&out, "keep me\n").unwrap();
+    let before = sha(&out);
+    let out_path = out.to_str().unwrap();
+    let run = agr(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--output",
+            out_path,
+            "--debug-unshown",
+            out_path,
+        ],
+    );
+    assert_eq!(run.code(), 1);
+    assert_eq!(
+        run.stderr(),
+        format!("refusing to write the debug listing over the output {out_path}\n")
+    );
+    assert_eq!(sha(&out), before);
+}
+
+#[test]
+fn debug_unshown_leaves_the_output_file_identical() {
+    let dir = TempDir::new().unwrap();
+    let file = fullscreen_cast().write(dir.path(), "f.cast");
+    let (plain, with) = (dir.path().join("a.jsonl"), dir.path().join("b.jsonl"));
+    let side = dir.path().join("side.jsonl");
+    let path = file.to_str().unwrap();
+    agr(dir.path(), &[path, "--output", plain.to_str().unwrap()]);
+    let run = agr(
+        dir.path(),
+        &[
+            path,
+            "--output",
+            with.to_str().unwrap(),
+            "--debug-unshown",
+            side.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code(), 0, "{}", run.stderr());
+    assert_eq!(
+        std::fs::read(&plain).unwrap(),
+        std::fs::read(&with).unwrap()
+    );
+}
+
+#[test]
+fn refuses_debug_unshown_equal_to_an_output_that_does_not_exist_yet() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let out = dir.path().join("new.jsonl");
+    let out_path = out.to_str().unwrap();
+    let run = agr(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--output",
+            out_path,
+            "--debug-unshown",
+            out_path,
+        ],
+    );
+    assert_eq!(run.code(), 1);
+    assert_eq!(
+        run.stderr(),
+        format!("refusing to write the debug listing over the output {out_path}\n")
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn refuses_debug_unshown_named_through_a_dot_dot_for_a_new_output() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let out = dir.path().join("new.jsonl");
+    let alias = dir.path().join("sub").join("..").join("new.jsonl");
+    let run = agr(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+            "--debug-unshown",
+            alias.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code(), 1, "{}", run.stderr());
+    assert!(!out.exists());
+}
+
+#[test]
+fn refuses_debug_unshown_that_is_a_dangling_symlink_to_the_output() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let out = dir.path().join("new.jsonl");
+    let link = dir.path().join("debug.jsonl");
+    std::os::unix::fs::symlink(&out, &link).unwrap();
+    let link_path = link.to_str().unwrap();
+    let run = agr(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+            "--debug-unshown",
+            link_path,
+        ],
+    );
+    assert_eq!(run.code(), 1);
+    assert_eq!(
+        run.stderr(),
+        format!("refusing to write the debug listing to a symbolic link {link_path}\n")
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn refuses_debug_unshown_that_is_a_hard_link_to_the_input() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let link = dir.path().join("debug.jsonl");
+    std::fs::hard_link(&file, &link).unwrap();
+    let before = sha(&file);
+    let link_path = link.to_str().unwrap();
+    let run = agr(
+        dir.path(),
+        &[file.to_str().unwrap(), "--debug-unshown", link_path],
+    );
+    assert_eq!(run.code(), 1);
+    assert_eq!(
+        run.stderr(),
+        format!("refusing to write the debug listing over the recording {link_path}\n")
+    );
+    assert_eq!(sha(&file), before);
+}
+
+#[test]
+fn refuses_debug_unshown_that_is_a_hard_link_to_the_output() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let out = dir.path().join("turns.jsonl");
+    std::fs::write(&out, "keep me\n").unwrap();
+    let link = dir.path().join("debug.jsonl");
+    std::fs::hard_link(&out, &link).unwrap();
+    let before = sha(&out);
+    let link_path = link.to_str().unwrap();
+    let run = agr(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+            "--debug-unshown",
+            link_path,
+        ],
+    );
+    assert_eq!(run.code(), 1);
+    assert_eq!(
+        run.stderr(),
+        format!("refusing to write the debug listing over the output {link_path}\n")
+    );
+    assert_eq!(sha(&out), before);
+}

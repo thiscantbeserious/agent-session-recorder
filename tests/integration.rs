@@ -93,6 +93,66 @@ mod preview_test;
 #[path = "integration/snapshot_terminal_test.rs"]
 mod snapshot_terminal_test;
 
+#[path = "integration/terminal_events_test.rs"]
+mod terminal_events_test;
+
+#[path = "integration/transcript_ledger_retire_test.rs"]
+mod transcript_ledger_retire_test;
+
+#[path = "integration/transcript_ledger_window_test.rs"]
+mod transcript_ledger_window_test;
+
+#[path = "integration/transcript_agnostic_test.rs"]
+mod transcript_agnostic_test;
+
+#[path = "integration/transcript_ledger_test.rs"]
+mod transcript_ledger_test;
+
+#[path = "integration/transcript_blink_test.rs"]
+mod transcript_blink_test;
+#[path = "integration/transcript_burst_test.rs"]
+mod transcript_burst_test;
+#[path = "integration/transcript_replay_test.rs"]
+mod transcript_replay_test;
+
+#[path = "integration/transcript_fullscreen_test.rs"]
+mod transcript_fullscreen_test;
+
+#[path = "integration/transcript_inline_time_test.rs"]
+mod transcript_inline_time_test;
+
+#[path = "integration/transcript_real_counts_test.rs"]
+mod transcript_real_counts_test;
+
+#[path = "integration/transcript_accounting_test.rs"]
+mod transcript_accounting_test;
+
+#[path = "integration/transcript_claude_chrome_test.rs"]
+mod transcript_claude_chrome_test;
+
+#[path = "integration/live_check_test.rs"]
+mod live_check_test;
+
+#[path = "integration/transcript_check_command_test.rs"]
+mod transcript_check_command_test;
+#[path = "integration/transcript_check_test.rs"]
+mod transcript_check_test;
+
+#[path = "integration/transcript_cli_test.rs"]
+mod transcript_cli_test;
+
+#[path = "integration/transcript_claude_nearmiss_test.rs"]
+mod transcript_claude_nearmiss_test;
+
+#[path = "integration/transcript_claude_rows_test.rs"]
+mod transcript_claude_rows_test;
+
+#[path = "integration/transcript_claude_parse_test.rs"]
+mod transcript_claude_parse_test;
+
+#[path = "integration/transcript_entry_test.rs"]
+mod transcript_entry_test;
+
 #[path = "integration/transform_test.rs"]
 mod transform_test;
 

@@ -90,6 +90,14 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         },
         Commands::Update { check } => commands::update::handle(check),
         Commands::Sync(cmd) => commands::sync::handle(cmd),
+        Commands::Transcript {
+            file,
+            output,
+            check,
+            debug_unshown,
+        } => {
+            commands::transcript::handle(&file, output.as_deref(), &check, debug_unshown.as_deref())
+        }
         Commands::Optimize {
             remove_silence,
             output,
