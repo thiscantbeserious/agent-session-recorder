@@ -7,7 +7,7 @@ use unicode_width::UnicodeWidthChar;
 use vte::Perform;
 
 use super::handlers::{log_unhandled_csi, log_unhandled_esc};
-use super::types::Cell;
+use super::types::{Cell, ScreenEvent};
 
 /// Performer that handles VTE callbacks and updates the buffer.
 pub(crate) struct TerminalPerformer<'a> {
@@ -22,8 +22,8 @@ pub(crate) struct TerminalPerformer<'a> {
     pub scroll_top: usize,
     /// Bottom margin of scroll region (0-indexed, inclusive)
     pub scroll_bottom: usize,
-    /// Optional callback for lines that are scrolled off the screen
-    pub scroll_callback: Option<&'a mut dyn FnMut(Vec<Cell>)>,
+    /// Optional sink for screen events, in the order they happen
+    pub event_sink: Option<&'a mut dyn FnMut(ScreenEvent)>,
 }
 
 impl<'a> TerminalPerformer<'a> {
@@ -47,40 +47,6 @@ impl<'a> TerminalPerformer<'a> {
             // Below scroll region - just move down if possible
             if *self.cursor_row + 1 < self.height {
                 *self.cursor_row += 1;
-            }
-        }
-    }
-
-    /// Scroll the scroll region up by n lines.
-    /// Removes lines from scroll_top and adds empty lines at scroll_bottom.
-    pub(crate) fn scroll_up_region(&mut self, n: usize) {
-        for _ in 0..n {
-            if self.scroll_top < self.height && self.scroll_bottom < self.height {
-                // Remove the line at scroll_top
-                let line = self.buffer.remove(self.scroll_top);
-
-                // If a callback is registered, pass the scrolled-off line to it
-                if let Some(ref mut cb) = self.scroll_callback {
-                    cb(line);
-                }
-
-                // Insert a new blank line at scroll_bottom
-                self.buffer
-                    .insert(self.scroll_bottom, vec![Cell::default(); self.width]);
-            }
-        }
-    }
-
-    /// Scroll the scroll region down by n lines.
-    /// Removes lines from scroll_bottom and adds empty lines at scroll_top.
-    pub(crate) fn scroll_down_region(&mut self, n: usize) {
-        for _ in 0..n {
-            if self.scroll_top < self.height && self.scroll_bottom < self.height {
-                // Remove the line at scroll_bottom
-                self.buffer.remove(self.scroll_bottom);
-                // Insert a new blank line at scroll_top
-                self.buffer
-                    .insert(self.scroll_top, vec![Cell::default(); self.width]);
             }
         }
     }
@@ -201,38 +167,6 @@ impl<'a> TerminalPerformer<'a> {
         }
     }
 
-    /// Delete n lines at cursor, scrolling up within scroll region.
-    pub(crate) fn delete_lines(&mut self, n: usize) {
-        // Only operates if cursor is within scroll region
-        if *self.cursor_row >= self.scroll_top && *self.cursor_row <= self.scroll_bottom {
-            for _ in 0..n {
-                if *self.cursor_row <= self.scroll_bottom {
-                    // Remove the line at cursor position
-                    self.buffer.remove(*self.cursor_row);
-                    // Insert a new blank line at scroll_bottom
-                    self.buffer
-                        .insert(self.scroll_bottom, vec![Cell::default(); self.width]);
-                }
-            }
-        }
-    }
-
-    /// Insert n blank lines at cursor, scrolling down within scroll region.
-    pub(crate) fn insert_lines(&mut self, n: usize) {
-        // Only operates if cursor is within scroll region
-        if *self.cursor_row >= self.scroll_top && *self.cursor_row <= self.scroll_bottom {
-            for _ in 0..n {
-                if *self.cursor_row <= self.scroll_bottom {
-                    // Remove the line at scroll_bottom
-                    self.buffer.remove(self.scroll_bottom);
-                    // Insert a new blank line at cursor position
-                    self.buffer
-                        .insert(*self.cursor_row, vec![Cell::default(); self.width]);
-                }
-            }
-        }
-    }
-
     /// Erase from cursor to end of screen.
     pub(crate) fn erase_to_eos(&mut self) {
         self.erase_to_eol();
@@ -295,12 +229,21 @@ impl Perform for TerminalPerformer<'_> {
             .map(|p| p.first().copied().unwrap_or(0))
             .collect();
 
-        // Handle DEC private mode sequences (ESC[?...h/l) and mouse tracking (ESC[<...)
-        // These are safe to ignore for text rendering purposes
-        if intermediates.contains(&b'?') || intermediates.contains(&b'<') {
-            // DEC private modes - we don't need to implement them for text rendering
-            // Common ones: ?25h/l (cursor visibility), ?2026h/l (synchronized update),
-            // ?1049h/l (alternate screen buffer), <... (mouse tracking SGR mode), etc.
+        // A private marker (`?` DEC modes, `<` mouse and keyboard pop, `>` and `=` keyboard and
+        // key modifiers) makes it a different sequence: `ESC[>5u` is no cursor restore and
+        // `ESC[>4;2m` is no text style. They are safe to ignore for text rendering purposes.
+        if intermediates
+            .iter()
+            .any(|i| matches!(i, b'?' | b'<' | b'>' | b'='))
+        {
+            // DEC private modes are not rendered. ?1049h/l is only reported as an event.
+            if intermediates.contains(&b'?') && params.contains(&1049) {
+                match action {
+                    'h' => self.emit(ScreenEvent::AltScreen(true)),
+                    'l' => self.emit(ScreenEvent::AltScreen(false)),
+                    _ => {}
+                }
+            }
             return;
         }
 

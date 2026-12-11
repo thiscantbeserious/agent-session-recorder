@@ -75,6 +75,9 @@ _agr() {
             agr,sync)
                 cmd="agr__sync"
                 ;;
+            agr,transcript)
+                cmd="agr__transcript"
+                ;;
             agr,update)
                 cmd="agr__update"
                 ;;
@@ -224,6 +227,9 @@ _agr() {
                 ;;
             agr__help,sync)
                 cmd="agr__help__sync"
+                ;;
+            agr__help,transcript)
+                cmd="agr__help__transcript"
                 ;;
             agr__help,update)
                 cmd="agr__help__update"
@@ -427,7 +433,7 @@ _agr() {
 
     case "${cmd}" in
         agr)
-            opts="-h -V --help --version record status cleanup list ls compress analyze play copy marker agents config shell update sync optimize completions help"
+            opts="-h -V --help --version record status cleanup list ls compress analyze play copy marker agents config shell update sync optimize transcript completions help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1057,7 +1063,7 @@ _agr() {
             return 0
             ;;
         agr__help)
-            opts="record status cleanup list compress analyze play copy marker agents config shell update sync optimize completions help"
+            opts="record status cleanup list compress analyze play copy marker agents config shell update sync optimize transcript completions help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1647,6 +1653,20 @@ _agr() {
         agr__help__sync__status)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        agr__help__transcript)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -2329,6 +2349,36 @@ _agr() {
                 return 0
             fi
             case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        agr__transcript)
+            opts="-o -h --output --check --debug-unshown --help <FILE>"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --output)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -o)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --check)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --debug-unshown)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;

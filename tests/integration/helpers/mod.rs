@@ -2,12 +2,15 @@
 
 #![allow(dead_code)]
 
+pub mod claude_cast;
+pub mod claude_rows;
 pub mod cli_sync;
 pub mod fake_remote;
 pub mod format_items;
 pub mod gist_fake;
 pub mod gist_rig;
 pub mod gist_store_fake;
+pub mod ledger_blocks;
 pub mod legacy_fake;
 pub mod pack_engine;
 pub mod pack_repo;
@@ -15,6 +18,7 @@ pub mod storage;
 pub mod update_fake;
 #[macro_use]
 pub mod store_contract;
+pub mod transcript_lines;
 pub mod tui_snapshot;
 
 use std::fs;

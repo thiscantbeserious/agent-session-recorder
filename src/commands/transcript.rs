@@ -1,0 +1,189 @@
+//! `agr transcript`: a Claude Code recording as JSONL turns.
+//!
+//! This is the only place that prints. Every failure is one line on stderr and exit 1.
+
+use std::io::Write;
+use std::path::Path;
+
+use agr::transcript::{convert_report, write_jsonl};
+use agr::Config;
+
+/// Run the command, a failure prints its message and exits with 1.
+#[cfg(not(tarpaulin_include))]
+pub fn handle(
+    file: &str,
+    output: Option<&str>,
+    check: &[String],
+    unshown: Option<&str>,
+) -> anyhow::Result<()> {
+    match run(file, output, check, unshown) {
+        Ok(()) => Ok(()),
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(1)
+        }
+    }
+}
+
+/// The files of a session chain as one text, in the order given. `None` without `--check`.
+fn read_chain(paths: &[String]) -> Result<Option<String>, String> {
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    for path in paths {
+        let part = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        text.push_str(&part);
+        if !part.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    Ok(Some(text))
+}
+
+/// An error chain as one line.
+fn one_line(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The path with symlinks and `..` resolved. A file that does not exist yet is its resolved
+/// parent folder plus its name.
+fn resolved(path: &Path) -> Option<std::path::PathBuf> {
+    if let Ok(full) = std::fs::canonicalize(path) {
+        return Some(full);
+    }
+    let name = path.file_name()?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    Some(std::fs::canonicalize(parent).ok()?.join(name))
+}
+
+/// Two existing paths that are one file under two hard links (same device and inode).
+#[cfg(unix)]
+fn same_inode(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_inode(_: &Path, _: &Path) -> bool {
+    false
+}
+
+/// The same file under two names, also when neither exists yet or one is a hard link.
+fn same_file(a: &Path, b: &Path) -> bool {
+    if same_inode(a, b) {
+        return true;
+    }
+    match (resolved(a), resolved(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn run(
+    file: &str,
+    output: Option<&str>,
+    check: &[String],
+    unshown: Option<&str>,
+) -> Result<(), String> {
+    let config = Config::load().map_err(|e| one_line(&e))?;
+    let input = super::resolve_existing_session(file, &config).map_err(|e| one_line(&e))?;
+    if output.is_some_and(|out| same_file(Path::new(out), &input)) {
+        return Err(format!("refusing to write over the recording {file}"));
+    }
+    if let Some(debug) = unshown {
+        if std::fs::symlink_metadata(debug).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "refusing to write the debug listing to a symbolic link {debug}"
+            ));
+        }
+        if same_file(Path::new(debug), &input) {
+            return Err(format!(
+                "refusing to write the debug listing over the recording {debug}"
+            ));
+        }
+        if output.is_some_and(|out| same_file(Path::new(debug), Path::new(out))) {
+            return Err(format!(
+                "refusing to write the debug listing over the output {debug}"
+            ));
+        }
+    }
+    // Read the transcript first, a missing one fails before anything is printed.
+    let transcript = read_chain(check)?;
+    let converted = convert_report(&input).map_err(|e| one_line(&e))?;
+    let mut bytes = Vec::new();
+    write_jsonl(&converted.entries, &mut bytes).map_err(|e| e.to_string())?;
+    match output {
+        Some(out) => std::fs::write(out, &bytes).map_err(|e| format!("cannot write {out}: {e}"))?,
+        None => std::io::stdout()
+            .write_all(&bytes)
+            .map_err(|e| e.to_string())?,
+    }
+    if let Some(path) = unshown {
+        write_unshown(&converted.report.unshown_texts, path)?;
+    }
+    converted.notes.iter().for_each(|note| eprintln!("{note}"));
+    match transcript {
+        Some(text) => run_check(&converted, &text),
+        None => Ok(()),
+    }
+}
+
+/// The debug listing: one JSON line per distinct text shown nowhere, with its rule.
+fn write_unshown(
+    texts: &std::collections::BTreeMap<&'static str, Vec<agr::transcript::Unshown>>,
+    path: &str,
+) -> Result<(), String> {
+    let mut out = String::new();
+    for (rule, list) in texts {
+        for t in list {
+            let line = serde_json::json!({"rule": rule, "rows": t.rows, "times": t.times, "kind": t.kind, "raw": t.raw, "text": t.text});
+            out.push_str(&format!("{line}\n"));
+        }
+    }
+    std::fs::write(path, out).map_err(|e| format!("cannot write {path}: {e}"))
+}
+
+/// Match the turns against a Claude Code transcript, print the report, fail on a wrong turn.
+fn run_check(converted: &agr::transcript::Converted, text: &str) -> Result<(), String> {
+    let report = converted.check(text)?;
+    for (text, versions) in &converted.report.versioned {
+        let head: String = text.chars().take(70).collect();
+        eprintln!("{versions} versions: {head}");
+    }
+    report.problems.iter().for_each(|p| eprintln!("{p}"));
+    let lossy = &converted.report.lossy;
+    if !lossy.is_empty() {
+        let unshown = &converted.report.lossy_unshown;
+        let rows: Vec<String> = lossy
+            .iter()
+            .map(|(rule, n)| {
+                format!(
+                    "{rule} {n} (shown nowhere {})",
+                    unshown.get(rule).unwrap_or(&0)
+                )
+            })
+            .collect();
+        eprintln!("rows not kept: {}", rows.join(", "));
+    }
+    let dropped = &converted.report.dropped;
+    if !dropped.is_empty() {
+        let fates: Vec<String> = dropped.iter().map(|(k, n)| format!("{k} {n}")).collect();
+        eprintln!("replaced rows by fate: {}", fates.join(", "));
+    }
+    eprintln!("{}", report.line());
+    if report.ok() {
+        Ok(())
+    } else {
+        std::process::exit(1)
+    }
+}

@@ -19,6 +19,7 @@ pub mod record;
 pub mod shell;
 pub mod status;
 pub mod sync;
+pub mod transcript;
 pub mod transform;
 pub mod update;
 
