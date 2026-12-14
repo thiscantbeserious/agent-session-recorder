@@ -425,6 +425,49 @@ EXAMPLES:
         file: String,
     },
 
+    /// Print the conversation of a Claude Code recording as JSONL turns
+    #[command(
+        long_about = "Print the conversation of a Claude Code recording as JSONL.
+
+Each line is one turn: seq, time in seconds, role (user, assistant, tool or gap)
+and the text that was on screen. A gap marks a spot that was not drawn or that
+cannot be read with certainty, it carries a reason. Same recording in, same
+bytes out. The recording is only read.
+
+EXAMPLES:
+    agr transcript session.cast
+        Print the turns to stdout
+
+    agr transcript claude/session.cast.gz --output turns.jsonl
+        Write the turns to a file"
+    )]
+    Transcript {
+        /// Path or short name of the .cast or .cast.gz recording
+        #[arg(help = "Path or short name of the recording")]
+        file: String,
+
+        /// Write the turns to a file instead of stdout
+        #[arg(long, short, value_name = "FILE", help = "Output file path")]
+        output: Option<String>,
+
+        /// Match every turn against a Claude Code transcript, report on stderr, exit 1 on a wrong
+        /// turn. Given several times, the files are one session chain in the order given.
+        #[arg(
+            long,
+            value_name = "TRANSCRIPT",
+            help = "Check the turns against a Claude Code transcript (.jsonl), repeat for a chain"
+        )]
+        check: Vec<String>,
+
+        /// Debug: list the distinct rows shown nowhere in the turns, per rule, as JSON lines.
+        #[arg(
+            long,
+            value_name = "FILE",
+            help = "Write the rows the turns show nowhere to a file (debug)"
+        )]
+        debug_unshown: Option<String>,
+    },
+
     /// Generate shell completions (internal use)
     #[command(hide = true)]
     Completions {

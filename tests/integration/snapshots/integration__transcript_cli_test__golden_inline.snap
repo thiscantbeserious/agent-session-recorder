@@ -1,0 +1,8 @@
+---
+source: tests/integration/transcript_cli_test.rs
+expression: run.stdout()
+---
+{"seq":0,"time":1.0,"role":"user","text":"list the files"}
+{"seq":1,"time":2.0,"role":"tool","text":"Read(a)\n⎿  Read 3 files (ctrl+o to expand)"}
+{"seq":2,"time":2.0,"role":"gap","reason":"collapsed"}
+{"seq":3,"time":3.0,"role":"assistant","text":"Three files."}

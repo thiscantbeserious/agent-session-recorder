@@ -36,22 +36,23 @@ For more information, see: https://github.com/thiscantbeserious/agent-session-re
 Usage: agr <COMMAND>
 
 Commands:
-  record    ESC[37mStart recording a sessionESC[0m
-  status    ESC[37mShow storage statisticsESC[0m
-  cleanup   ESC[37mInteractive cleanup of old sessionsESC[0m
-  list      ESC[37mList recorded sessions [aliases: ls]ESC[0m
-  compress  ESC[37mCompress plain sessions to .cast.gzESC[0m
-  analyze   ESC[37mAnalyze a recording with AIESC[0m
-  play      ESC[37mPlay a recording with the native playerESC[0m
-  copy      ESC[37mCopy a recording to the clipboardESC[0m
-  marker    ESC[37mManage markers in cast filesESC[0m
-  agents    ESC[37mManage configured agentsESC[0m
-  config    ESC[37mConfiguration managementESC[0m
-  shell     ESC[37mManage shell integrationESC[0m
-  update    ESC[37mUpdate agr to the latest GitHub releaseESC[0m
-  sync      ESC[37mSync encrypted sessions to a remote (secret gists)ESC[0m
-  optimize  ESC[37mOptimize asciicast recordings (removes silence)ESC[0m
-  help      ESC[37mPrint this message or the help of the given subcommand(s)ESC[0m
+  record      ESC[37mStart recording a sessionESC[0m
+  status      ESC[37mShow storage statisticsESC[0m
+  cleanup     ESC[37mInteractive cleanup of old sessionsESC[0m
+  list        ESC[37mList recorded sessions [aliases: ls]ESC[0m
+  compress    ESC[37mCompress plain sessions to .cast.gzESC[0m
+  analyze     ESC[37mAnalyze a recording with AIESC[0m
+  play        ESC[37mPlay a recording with the native playerESC[0m
+  copy        ESC[37mCopy a recording to the clipboardESC[0m
+  marker      ESC[37mManage markers in cast filesESC[0m
+  agents      ESC[37mManage configured agentsESC[0m
+  config      ESC[37mConfiguration managementESC[0m
+  shell       ESC[37mManage shell integrationESC[0m
+  update      ESC[37mUpdate agr to the latest GitHub releaseESC[0m
+  sync        ESC[37mSync encrypted sessions to a remote (secret gists)ESC[0m
+  optimize    ESC[37mOptimize asciicast recordings (removes silence)ESC[0m
+  transcript  ESC[37mPrint the conversation of a Claude Code recording as JSONL turnsESC[0m
+  help        ESC[37mPrint this message or the help of the given subcommand(s)ESC[0m
 
 Options:
   -h, --help

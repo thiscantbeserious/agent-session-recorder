@@ -1,0 +1,42 @@
+---
+source: tests/integration/snapshot_cli_test.rs
+expression: output
+---
+=== agr transcript --help ===
+Exit code: 0
+
+--- stdout ---
+Print the conversation of a Claude Code recording as JSONL.
+
+Each line is one turn: seq, time in seconds, role (user, assistant, tool or gap)
+and the text that was on screen. A gap marks a spot that was not drawn or that
+cannot be read with certainty, it carries a reason. Same recording in, same
+bytes out. The recording is only read.
+
+EXAMPLES:
+    agr transcript session.cast
+        Print the turns to stdout
+
+    agr transcript claude/session.cast.gz --output turns.jsonl
+        Write the turns to a file
+
+Usage: agr transcript [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>
+          Path or short name of the recording
+
+Options:
+  -o, --output <FILE>
+          Output file path
+
+      --check <TRANSCRIPT>
+          Check the turns against a Claude Code transcript (.jsonl), repeat for a chain
+
+      --debug-unshown <FILE>
+          Write the rows the turns show nowhere to a file (debug)
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+--- stderr ---

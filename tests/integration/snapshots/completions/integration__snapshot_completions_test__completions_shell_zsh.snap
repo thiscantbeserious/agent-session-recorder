@@ -739,6 +739,17 @@ _arguments "${_arguments_options[@]}" : \
 ':file -- Path to the .cast recording file:_default' \
 && ret=0
 ;;
+(transcript)
+_arguments "${_arguments_options[@]}" : \
+'-o+[Output file path]:FILE:_default' \
+'--output=[Output file path]:FILE:_default' \
+'*--check=[Check the turns against a Claude Code transcript (.jsonl), repeat for a chain]:TRANSCRIPT:_default' \
+'--debug-unshown=[Write the rows the turns show nowhere to a file (debug)]:FILE:_default' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+':file -- Path or short name of the recording:_default' \
+&& ret=0
+;;
 (completions)
 _arguments "${_arguments_options[@]}" : \
 '--shell=[Shell to generate completions for (clap native)]:SHELL:(bash elvish fish powershell zsh)' \
@@ -1011,6 +1022,10 @@ esac
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(transcript)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (completions)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -1047,6 +1062,7 @@ _agr_commands() {
 'update:Update agr to the latest GitHub release' \
 'sync:Sync encrypted sessions to a remote (secret gists)' \
 'optimize:Optimize asciicast recordings (removes silence)' \
+'transcript:Print the conversation of a Claude Code recording as JSONL turns' \
 'completions:Generate shell completions (internal use)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -1310,6 +1326,7 @@ _agr__help_commands() {
 'update:Update agr to the latest GitHub release' \
 'sync:Sync encrypted sessions to a remote (secret gists)' \
 'optimize:Optimize asciicast recordings (removes silence)' \
+'transcript:Print the conversation of a Claude Code recording as JSONL turns' \
 'completions:Generate shell completions (internal use)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -1557,6 +1574,11 @@ _agr__help__sync__push_commands() {
 _agr__help__sync__status_commands() {
     local commands; commands=()
     _describe -t commands 'agr help sync status commands' commands "$@"
+}
+(( $+functions[_agr__help__transcript_commands] )) ||
+_agr__help__transcript_commands() {
+    local commands; commands=()
+    _describe -t commands 'agr help transcript commands' commands "$@"
 }
 (( $+functions[_agr__help__update_commands] )) ||
 _agr__help__update_commands() {
@@ -1839,6 +1861,11 @@ _agr__sync__push_commands() {
 _agr__sync__status_commands() {
     local commands; commands=()
     _describe -t commands 'agr sync status commands' commands "$@"
+}
+(( $+functions[_agr__transcript_commands] )) ||
+_agr__transcript_commands() {
+    local commands; commands=()
+    _describe -t commands 'agr transcript commands' commands "$@"
 }
 (( $+functions[_agr__update_commands] )) ||
 _agr__update_commands() {

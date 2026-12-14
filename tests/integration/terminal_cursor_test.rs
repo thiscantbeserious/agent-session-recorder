@@ -132,3 +132,21 @@ fn tab_moves_to_next_tab_stop() {
     assert!(output.contains("B"));
     assert!(output.len() >= 8);
 }
+
+/// Claude Code 2.1.322 pops the keyboard mode with `ESC[<u`, pushes it with `ESC[>5u` and sets
+/// key modifiers with `ESC[>4;2m` at start and exit. A private marker means none of the plain
+/// sequences: `u` is not a cursor restore and `m` is not a text style.
+#[test]
+fn private_u_and_m_sequences_do_not_move_the_cursor_or_style_text() {
+    let mut buf = TerminalBuffer::new(10, 4);
+    buf.process("\x1b7one\r\ntwo\x1b[<u\x1b[>5u\x1b[=5u\x1b[>4;2mX", None);
+    assert_eq!(
+        buf.cursor_row(),
+        1,
+        "the cursor stays where the text left it"
+    );
+    let row: String = buf.row(1).unwrap().iter().map(|c| c.char).collect();
+    assert!(row.starts_with("twoX"), "{row:?}");
+    let x = buf.row(1).unwrap()[3];
+    assert!(!x.style.underline && !x.style.dim, "{:?}", x.style);
+}

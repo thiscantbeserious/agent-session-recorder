@@ -66,3 +66,18 @@ impl Default for Cell {
 pub struct StyledLine {
     pub cells: Vec<Cell>,
 }
+
+/// Event raised while processing output, in the order it happens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenEvent {
+    /// A row left the top of the scroll region `top..=bottom` (0-indexed).
+    Scrolled {
+        row: Vec<Cell>,
+        top: usize,
+        bottom: usize,
+    },
+    /// `ESC[3J` was processed, raised before the screen is cleared.
+    ScrollbackCleared,
+    /// The alternate screen was switched on (`true`) or off (`false`).
+    AltScreen(bool),
+}

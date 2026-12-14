@@ -93,6 +93,115 @@ mod preview_test;
 #[path = "integration/snapshot_terminal_test.rs"]
 mod snapshot_terminal_test;
 
+#[path = "integration/terminal_events_test.rs"]
+mod terminal_events_test;
+
+#[path = "integration/transcript_ledger_retire_test.rs"]
+mod transcript_ledger_retire_test;
+
+#[path = "integration/transcript_ledger_glue_test.rs"]
+mod transcript_ledger_glue_test;
+
+#[path = "integration/transcript_ledger_loss_test.rs"]
+mod transcript_ledger_loss_test;
+
+#[path = "integration/transcript_ledger_vanish_test.rs"]
+mod transcript_ledger_vanish_test;
+
+#[path = "integration/transcript_ledger_window_test.rs"]
+mod transcript_ledger_window_test;
+
+#[path = "integration/transcript_agnostic_test.rs"]
+mod transcript_agnostic_test;
+
+#[path = "integration/transcript_ledger_test.rs"]
+mod transcript_ledger_test;
+
+#[path = "integration/transcript_ledger_gaps_test.rs"]
+mod transcript_ledger_gaps_test;
+
+#[path = "integration/transcript_blink_test.rs"]
+mod transcript_blink_test;
+#[path = "integration/transcript_burst_test.rs"]
+mod transcript_burst_test;
+#[path = "integration/transcript_queue_colour_test.rs"]
+mod transcript_queue_colour_test;
+#[path = "integration/transcript_replay_test.rs"]
+mod transcript_replay_test;
+
+#[path = "integration/transcript_fullscreen_test.rs"]
+mod transcript_fullscreen_test;
+
+#[path = "integration/transcript_overlay_test.rs"]
+mod transcript_overlay_test;
+
+#[path = "integration/transcript_overlay_kinds_test.rs"]
+mod transcript_overlay_kinds_test;
+
+#[path = "integration/transcript_overlay_known_test.rs"]
+mod transcript_overlay_known_test;
+
+#[path = "integration/transcript_overlay_cover_test.rs"]
+mod transcript_overlay_cover_test;
+#[path = "integration/transcript_overlay_drop_test.rs"]
+mod transcript_overlay_drop_test;
+#[path = "integration/transcript_overlay_scroll_test.rs"]
+mod transcript_overlay_scroll_test;
+#[path = "integration/transcript_overlay_store_test.rs"]
+mod transcript_overlay_store_test;
+
+#[path = "integration/transcript_inline_sticky_test.rs"]
+mod transcript_inline_sticky_test;
+#[path = "integration/transcript_inline_time_test.rs"]
+mod transcript_inline_time_test;
+
+#[path = "integration/transcript_real_counts_test.rs"]
+mod transcript_real_counts_test;
+
+#[path = "integration/transcript_accounting_test.rs"]
+mod transcript_accounting_test;
+
+#[path = "integration/transcript_claude_chrome_test.rs"]
+mod transcript_claude_chrome_test;
+
+#[path = "integration/live_check_test.rs"]
+mod live_check_test;
+
+#[path = "integration/transcript_check_command_test.rs"]
+mod transcript_check_command_test;
+#[path = "integration/transcript_check_test.rs"]
+mod transcript_check_test;
+
+#[path = "integration/transcript_check_thinking_test.rs"]
+mod transcript_check_thinking_test;
+
+#[path = "integration/transcript_thinking_summary_test.rs"]
+mod transcript_thinking_summary_test;
+
+#[path = "integration/transcript_monitor_event_test.rs"]
+mod transcript_monitor_event_test;
+
+#[path = "integration/transcript_check_wrap_test.rs"]
+mod transcript_check_wrap_test;
+
+#[path = "integration/transcript_cli_test.rs"]
+mod transcript_cli_test;
+
+#[path = "integration/transcript_claude_nearmiss_test.rs"]
+mod transcript_claude_nearmiss_test;
+
+#[path = "integration/transcript_claude_rows_test.rs"]
+mod transcript_claude_rows_test;
+
+#[path = "integration/transcript_claude_spinner_grammar_test.rs"]
+mod transcript_claude_spinner_grammar_test;
+
+#[path = "integration/transcript_claude_parse_test.rs"]
+mod transcript_claude_parse_test;
+
+#[path = "integration/transcript_entry_test.rs"]
+mod transcript_entry_test;
+
 #[path = "integration/transform_test.rs"]
 mod transform_test;
 

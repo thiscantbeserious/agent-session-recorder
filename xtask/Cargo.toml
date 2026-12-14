@@ -14,3 +14,7 @@ clap_mangen = "0.2"
 agr = { path = ".." }
 # File operations
 anyhow = "1.0"
+# SHA-256 of the recordings, already in the lockfile through agr
+sha2 = "0.10"
+# Transcript lines of the live check, already in the lockfile through agr
+serde_json = "1"
