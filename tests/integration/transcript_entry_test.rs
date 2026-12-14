@@ -98,6 +98,7 @@ fn golden_bytes() {
         Entry::gap(3, 9410, PlainGap::Collapsed),
         Entry::redrawn_turn(4, 812, TurnRole::User, "fix the test"),
         Entry::unclassified(5, 123456, "odd"),
+        Entry::turn(6, 130000, TurnRole::Thinking, "Stage 57 next."),
     ];
     let mut out = Vec::new();
     write_jsonl(&entries, &mut out).unwrap();
@@ -108,6 +109,7 @@ fn golden_bytes() {
         "{\"seq\":3,\"time\":9.41,\"role\":\"gap\",\"reason\":\"collapsed\"}\n",
         "{\"seq\":4,\"time\":0.812,\"role\":\"user\",\"text\":\"fix the test\",\"redrawn\":true}\n",
         "{\"seq\":5,\"time\":123.456,\"role\":\"gap\",\"text\":\"odd\",\"reason\":\"unclassified\"}\n",
+        "{\"seq\":6,\"time\":130.0,\"role\":\"thinking\",\"text\":\"Stage 57 next.\"}\n",
     );
     assert_eq!(String::from_utf8(out).unwrap(), expected);
 }

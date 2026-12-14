@@ -9,8 +9,9 @@ use super::account::check_accounting;
 use super::markers::{
     classify, is_grey_summary_row, is_prompt_bg, is_sticky_prompt, is_tool_group, Class,
     AGENTS_STOPPED, BANNER, BLANK, CTRL_B_HINT, DOT, FOOTER, HOOK_TIMEOUT_NOTE, LOCAL_OUTPUT,
-    ORG_CONFIG, PROMPT, RESULT, RULE, SEND_HINT, SIDE_HINT, SLASH_MENU, SPINNER, STATUS,
-    TASK_STILL_RUNNING, THINKING_SUMMARY, THOUGHT, TIMING, USAGE_CREDITS_HINT, WARNING,
+    NEW_TASK_HINT, ORG_CONFIG, PILL, PROMPT, RESULT, RULE, SEND_HINT, SIDE_HINT, SLASH_MENU,
+    SPINNER, STATUS, TASK_STILL_RUNNING, THINKING_SUMMARY, THOUGHT, TIMING, USAGE_CREDITS_HINT,
+    WARNING,
 };
 use super::rows;
 use crate::transcript::{Block, BlockKind, Parsed, Repeat, Row, RowAccount, ToolState};
@@ -33,6 +34,8 @@ struct Builder {
     notice: bool,
     /// Rows that belong to the 3-row startup banner.
     banner: Vec<bool>,
+    /// Rows whose last visible cell is grey, the thinking summary tail is.
+    grey_end: Vec<bool>,
     /// The row fed last is a dotless running group row (and the one fed before it).
     dotless: Option<usize>,
     dotless_prev: Option<usize>,
@@ -40,19 +43,22 @@ struct Builder {
     mark: Option<Repeat>,
     /// The footer shows the queue box.
     box_up: bool,
+    /// Rows of an inline session: a sticky header can be on any of them, on a page only on the
+    /// first.
+    inline: bool,
 }
 
 /// Blocks of rows that hold no footer, like the rows that scrolled off in an inline session.
 ///
 /// Fails when a row has no account, in every build.
 pub fn parse_accounted(rows: &[Row]) -> Result<Parsed, String> {
-    parse_rows(rows, false, false)
+    parse_rows(rows, false, false, true)
 }
 
 /// `queued`: the input box says there are queued messages, so the prompts at the bottom of the
 /// conversation are not submitted yet. `sticky`: the first row is the sticky prompt of a page
 /// scrolled inside an answer, the rows below it go on a block whose start is not on the page.
-fn parse_rows(rows: &[Row], queued: bool, sticky: bool) -> Result<Parsed, String> {
+fn parse_rows(rows: &[Row], queued: bool, sticky: bool, inline: bool) -> Result<Parsed, String> {
     let mut b = Builder {
         done: Vec::new(),
         cur: Cur::Open(BlockKind::Cut, Vec::new()),
@@ -61,10 +67,12 @@ fn parse_rows(rows: &[Row], queued: bool, sticky: bool) -> Result<Parsed, String
         group: false,
         notice: false,
         banner: banner_rows(rows),
+        grey_end: rows.iter().map(rows::has_grey_end).collect(),
         dotless: None,
         dotless_prev: None,
         mark: None,
         box_up: queued,
+        inline,
     };
     for (i, r) in rows.iter().enumerate() {
         b.feed(i, r);
@@ -97,7 +105,7 @@ pub fn parse_page_accounted(rows: &[Row]) -> Result<Option<Parsed>, String> {
         return Ok(None);
     };
     let sticky = above.first().is_some_and(is_sticky_prompt);
-    let mut parsed = parse_rows(above, has_queue_box(&rows[above.len()..]), sticky)?;
+    let mut parsed = parse_rows(above, has_queue_box(&rows[above.len()..]), sticky, false)?;
     parsed.rows.resize(rows.len(), RowAccount::Chrome(FOOTER));
     check_accounting(rows, &parsed)?;
     Ok(Some(parsed))
@@ -136,6 +144,8 @@ fn banner_rows(rows: &[Row]) -> Vec<bool> {
     marks
 }
 
+const MONITOR_EVENT: &str = "Monitor event: ";
+
 /// The interrupt result row, an `Unknown` gap under a tool block (not measured as chrome).
 const INTERRUPT_ROW: &str = "⎿  Interrupted · What should Claude do instead?";
 
@@ -160,6 +170,9 @@ impl Builder {
         if self.banner[i] {
             return self.chrome(i, BANNER);
         }
+        if rows::is_pill_only(row) {
+            return self.chrome(i, PILL);
+        }
         match row.text.chars().next() {
             None => self.blank(i),
             Some(g @ (DOT | PROMPT)) => self.start_marker(i, g, row),
@@ -173,6 +186,8 @@ impl Builder {
         if rows::is_spinner(&row.text)
             || rows::is_resuming_spinner(&row.text)
             || rows::is_spinner_with_text(&row.text)
+            || rows::is_retry_notice(&row.text)
+            || rows::is_spinner_tail(&row.text)
         {
             self.chrome(i, SPINNER);
         } else if rows::is_timing(row) {
@@ -213,7 +228,23 @@ impl Builder {
         let rest = row.text[glyph.len_utf8()..].trim_start();
         match classify(glyph, &row.first) {
             Some(Class::Chrome(rule)) => self.chrome(i, rule),
-            Some(Class::User) => self.switch(open(BlockKind::User, i, rest)),
+            Some(Class::User) => {
+                self.switch(open(BlockKind::User, i, rest));
+                // The text is drawn in the grey of a queued message (decision 55), the replay
+                // trusts it only for a version that was measured and a recording that proves it.
+                if rows::is_queued_grey(row) {
+                    self.mark = Some(Repeat::Grey);
+                }
+                // The header of a scrolled answer shows the prompt again in a style no submitted
+                // prompt has (ADR 6.4.1).
+                if self.inline && is_sticky_prompt(row) {
+                    self.mark = Some(Repeat::Sticky);
+                }
+            }
+            // A Monitor's task notification is drawn white like an answer (ADR 3.4).
+            Some(Class::Assistant) if rest.starts_with(MONITOR_EVENT) => {
+                self.switch(open(BlockKind::Tool(ToolState::Done), i, rest))
+            }
             Some(Class::Assistant) => self.switch(open(BlockKind::Assistant, i, rest)),
             Some(Class::Tool(ToolState::Running)) if rows::is_task_still_running(rest) => {
                 self.chrome(i, TASK_STILL_RUNNING)
@@ -272,6 +303,8 @@ impl Builder {
             Some(WARNING)
         } else if rows::is_resuming_spinner(&row.text) {
             Some(SPINNER)
+        } else if rows::is_new_task_hint(row) {
+            Some(NEW_TASK_HINT)
         } else {
             None
         }
@@ -359,7 +392,7 @@ impl Builder {
             match block.kind {
                 BlockKind::User => {
                     // The hint already proved this one queued.
-                    block.repeat = block.repeat.or(Some(Repeat::Inferred));
+                    block.repeat = infer(block.repeat);
                     break;
                 }
                 BlockKind::Unknown => {}
@@ -396,10 +429,11 @@ impl Builder {
             else {
                 return;
             };
-            if self.done[k].kind != BlockKind::User || self.done[k].repeat.is_some() {
+            let taken = !matches!(self.done[k].repeat, None | Some(Repeat::Grey));
+            if self.done[k].kind != BlockKind::User || taken {
                 return;
             }
-            self.done[k].repeat = Some(Repeat::Inferred);
+            self.done[k].repeat = infer(self.done[k].repeat);
             at = j - 1;
             while at > 0 && self.account[at - 1] == Some(RowAccount::InBlock(k)) {
                 at -= 1;
@@ -445,6 +479,25 @@ impl Builder {
             .for_each(|(i, _)| self.account[*i] = Some(account));
     }
 
+    /// An assistant block whose last row ends in the grey summary tail is thinking text the screen
+    /// proves (ADR 3.4). The tail is chrome, a row of only the tail goes with it.
+    fn thinking_summary(&mut self, kind: BlockKind, rows: &mut Vec<(usize, String)>) -> BlockKind {
+        let ends = rows
+            .last()
+            .is_some_and(|(i, r)| rows::ends_thinking_summary(r) && self.grey_end[*i]);
+        if kind != BlockKind::Assistant || !ends {
+            return kind;
+        }
+        let (i, last) = rows.pop().expect("checked above");
+        let text = rows::without_thinking_tail(&last);
+        if text.is_empty() {
+            self.account[i] = Some(RowAccount::Chrome(THINKING_SUMMARY));
+        } else {
+            rows.push((i, text.to_string()));
+        }
+        BlockKind::Thinking
+    }
+
     fn close(&mut self) {
         let mark = self.mark.take();
         let Cur::Open(kind, mut rows) = std::mem::replace(&mut self.cur, Cur::Chrome) else {
@@ -457,15 +510,7 @@ impl Builder {
         if rows.is_empty() {
             return;
         }
-        if kind == BlockKind::Assistant
-            && rows
-                .last()
-                .is_some_and(|(_, r)| rows::ends_thinking_summary(r))
-        {
-            rows.iter()
-                .for_each(|(i, _)| self.account[*i] = Some(RowAccount::Chrome(THINKING_SUMMARY)));
-            return;
-        }
+        let kind = self.thinking_summary(kind, &mut rows);
         // The organization notice, drawn as a grey tool row that may wrap (decision 45).
         if kind == BlockKind::Tool(ToolState::Running) {
             let text = rows
@@ -519,4 +564,13 @@ fn is_collapsed(row: &str) -> bool {
 /// keeps its background, or is drawn at indent 2 right under it. Any other row is another text.
 fn continues_prompt(row: &Row, blank_before: bool) -> bool {
     is_prompt_bg(&row.first) || (!blank_before && rows::indent(&row.text) == 2)
+}
+
+/// The mark of a prompt taken for queued by its position: a grey one keeps its colour proof.
+fn infer(repeat: Option<Repeat>) -> Option<Repeat> {
+    match repeat {
+        None => Some(Repeat::Inferred),
+        Some(Repeat::Grey) => Some(Repeat::GreyInferred),
+        other => other,
+    }
 }

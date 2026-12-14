@@ -84,58 +84,6 @@ fn page_without_footer_is_skipped() {
 }
 
 #[test]
-fn overlay_page_is_skipped() {
-    let mut c = cast();
-    page(&mut c, 1.0, &[user("hello"), answer("one")]);
-    page(
-        &mut c,
-        1.0,
-        &[answer("older rows"), "Jump to bottom".to_string() + "\r\n"],
-    );
-    let dir = TempDir::new().unwrap();
-    let got = convert_report(&c.write(dir.path(), "overlay.cast")).unwrap();
-    assert_eq!(got.entries.len(), 2);
-    assert_eq!(got.report.pages_skipped.get("overlay"), Some(&1));
-}
-
-#[test]
-fn a_page_with_the_new_messages_pill_is_skipped() {
-    // The user scrolled up, the pill lies over the bottom row and hides part of its text.
-    for pill in ["1 new message (click) ↓", "3 new messages (click) ↓"] {
-        let mut c = cast();
-        page(&mut c, 1.0, &[user("hello"), answer("one")]);
-        page(
-            &mut c,
-            1.0,
-            &[
-                answer("older rows"),
-                format!("text before {pill} text after\r\n"),
-            ],
-        );
-        let dir = TempDir::new().unwrap();
-        let got = convert_report(&c.write(dir.path(), "pill.cast")).unwrap();
-        assert_eq!(got.entries.len(), 2, "{pill}");
-        assert_eq!(got.report.pages_skipped.get("overlay"), Some(&1), "{pill}");
-    }
-}
-
-#[test]
-fn a_new_message_text_without_the_pill_shape_is_no_overlay() {
-    let mut c = cast();
-    page(&mut c, 1.0, &[user("hi")]);
-    for text in [
-        "a new message (click) ↓ is no pill",
-        "1 new message (click) is no pill",
-        "1 new messages ↓ is no pill",
-    ] {
-        page(&mut c, 1.0, &[user("hi"), answer(text)]);
-    }
-    let dir = TempDir::new().unwrap();
-    let got = convert_report(&c.write(dir.path(), "near.cast")).unwrap();
-    assert_eq!(got.report.pages_skipped.get("overlay"), None);
-}
-
-#[test]
 fn equal_page_is_skipped() {
     let mut c = cast();
     page(&mut c, 1.0, &[user("hello")]);
@@ -311,4 +259,31 @@ fn a_message_sent_while_the_agent_works_is_no_turn_start() {
     working_page(&mut c, 1.0, "go on", 12);
     working_page(&mut c, 1.0, "", 13);
     assert_eq!(turn_starts(&c, "queued.cast"), 0);
+}
+
+#[test]
+fn a_row_of_a_frame_drawn_without_the_park_pair_is_screen_text() {
+    // A dialog held on screen for a second, drawn without the park pair, is no page, but it
+    // was on screen: the check needs its rows to prove what the cast drew.
+    let mut c = cast();
+    page(&mut c, 1.0, &[user("hello")]);
+    c.out(1.0, "\x1b[3;1H\x1b[2Ka dialog row held on screen");
+    c.out(1.0, "\x1b[3;1H\x1b[2K");
+    // An in-between state with no delay after it was never on screen.
+    c.split(
+        1.0,
+        &["\x1b[4;1H\x1b[2Ka state never shown", "\x1b[4;1H\x1b[2K"],
+    );
+    page(&mut c, 1.0, &[user("hello")]);
+    let dir = TempDir::new().unwrap();
+    let got = convert_report(&c.write(dir.path(), "dialog-rows.cast")).unwrap();
+    let screen = &got.report.screen_texts;
+    assert!(
+        screen.iter().any(|t| t == "a dialog row held on screen"),
+        "{screen:?}"
+    );
+    assert!(
+        !screen.iter().any(|t| t == "a state never shown"),
+        "{screen:?}"
+    );
 }

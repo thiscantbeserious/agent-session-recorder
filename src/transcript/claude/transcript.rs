@@ -11,10 +11,16 @@ pub(super) enum Item {
     Typed {
         text: String,
         shown: String,
+        /// The image blocks of the message: the screen draws each as an `[Image #N]` placeholder.
+        images: usize,
+        /// Recorded as a queued message: the typed copy that absorbs it comes later.
+        queued: bool,
         ts: i64,
     },
     /// One assistant text part.
     Part { words: Vec<String>, ts: i64 },
+    /// One assistant thinking block.
+    Thinking { words: Vec<String>, ts: i64 },
     /// A tool call with the collapsed text of its input values.
     ToolUse {
         id: String,
@@ -52,9 +58,7 @@ pub(super) enum Item {
     },
 }
 
-pub(super) fn collapse(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+pub(super) use crate::transcript::collapse;
 
 /// Lower-case alphanumeric words, markup and box-drawing characters fall away.
 pub(super) fn words(text: &str) -> Vec<String> {
@@ -187,12 +191,30 @@ fn user_items(entry: &Value, ts: i64, out: &mut Vec<Item>) {
     } else if text.starts_with("<command-name>") || text.starts_with("<command-message>") {
         out.extend(command_text(text).map(|text| typed(text, ts)));
     } else if !text.starts_with('<') && !text.is_empty() {
-        out.push(typed(text.to_string(), ts));
+        let images = content
+            .as_array()
+            .map_or(0, |b| b.iter().filter(|b| b["type"] == "image").count());
+        out.push(match typed(text.to_string(), ts) {
+            Item::Typed {
+                text, shown, ts, ..
+            } => Item::Typed {
+                text,
+                shown,
+                images,
+                queued: false,
+                ts,
+            },
+            other => other,
+        });
     }
 }
 
 /// The text collapsed, and the part of it before the first line that starts with `⎿`.
 fn typed(text: String, ts: i64) -> Item {
+    typed_as(text, ts, false)
+}
+
+fn typed_as(text: String, ts: i64, queued: bool) -> Item {
     let before: Vec<&str> = text
         .lines()
         .take_while(|l| !l.trim_start().starts_with('⎿'))
@@ -200,7 +222,9 @@ fn typed(text: String, ts: i64) -> Item {
     Item::Typed {
         shown: collapse(&before.join("\n")),
         text: collapse(&text),
+        images: 0,
         ts,
+        queued,
     }
 }
 
@@ -218,8 +242,29 @@ fn queued_item(entry: &Value, ts: i64, out: &mut Vec<Item>) {
         out.extend(notice(text, ts));
     } else if attachment["origin"]["kind"] == "human" && !text.is_empty() && !text.starts_with('<')
     {
-        out.push(typed(text.to_string(), ts));
+        out.push(typed_as(text.to_string(), ts, true));
     }
+}
+
+/// A queued message and the typed one that absorbs it are one event on screen: the queued copy
+/// goes when the same text is typed within ten minutes after it.
+fn drop_queued_copies(items: Vec<Item>) -> Vec<Item> {
+    const WINDOW_MS: i64 = 600_000;
+    let later_typed = |at: usize, text: &str, ts: i64| {
+        items[at + 1..].iter().any(|i| {
+            matches!(i, Item::Typed { text: t, queued: false, ts: t_ts, .. } if t == text && *t_ts >= ts && *t_ts - ts <= WINDOW_MS)
+        })
+    };
+    let drop: Vec<bool> = items
+        .iter()
+        .enumerate()
+        .map(|(at, i)| matches!(i, Item::Typed { text, queued: true, ts, .. } if later_typed(at, text, *ts)))
+        .collect();
+    items
+        .into_iter()
+        .zip(drop)
+        .filter_map(|(i, d)| (!d).then_some(i))
+        .collect()
 }
 
 /// `<teammate-message teammate_id="x" …>{"type":"idle_notification","result":"…"}`: the screen
@@ -254,11 +299,28 @@ fn teammate_notice(text: &str, ts: i64) -> Option<Item> {
 
 fn notice(text: &str, ts: i64) -> Option<Item> {
     let summary = collapse(&between(text, "<summary>", "</summary>")?);
+    let summary = monitor_row(&summary, text).unwrap_or(summary);
     Some(Item::Notice {
         summary,
         body: collapse(text),
         ts,
     })
+}
+
+/// A Monitor notification `Monitor event: "name"` with its `<event>` is drawn as
+/// `Monitor event: <first line of the event> · name`.
+fn monitor_row(summary: &str, text: &str) -> Option<String> {
+    let name = summary
+        .strip_prefix("Monitor event: \"")?
+        .strip_suffix('"')?;
+    let event = between(text, "<event>", "</event>")?;
+    let first = event.lines().next().unwrap_or_default();
+    let first = first
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&");
+    Some(collapse(&format!("Monitor event: {first} · {name}")))
 }
 
 fn assistant_items(entry: &Value, ts: i64, out: &mut Vec<Item>) {
@@ -270,6 +332,10 @@ fn assistant_items(entry: &Value, ts: i64, out: &mut Vec<Item>) {
             Some("text") => {
                 let words = words(b["text"].as_str().unwrap_or_default());
                 out.push(Item::Part { words, ts });
+            }
+            Some("thinking") => {
+                let words = words(b["thinking"].as_str().unwrap_or_default());
+                out.push(Item::Thinking { words, ts });
             }
             Some("tool_use") => {
                 let mut values = Vec::new();
@@ -375,5 +441,5 @@ pub(super) fn read(jsonl: &str) -> Vec<Item> {
             _ => {}
         }
     }
-    out
+    drop_queued_copies(out)
 }

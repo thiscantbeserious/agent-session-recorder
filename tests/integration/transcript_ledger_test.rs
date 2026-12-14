@@ -695,3 +695,56 @@ fn identical_sticky_prompts_with_a_submit_seen_by_the_replay_between_both_surviv
     let got = users(&l.finish());
     assert_eq!(got, vec!["User:continue", "User:continue"]);
 }
+
+#[test]
+fn a_preview_gap_says_whether_its_position_alone_made_it_a_preview() {
+    let preview_of = |entries: &[Entry]| {
+        entries
+            .iter()
+            .find(|e| e.reason().is_some() && e.text() == Some("go on"))
+            .map(|e| (e.is_queue_preview(), e.is_position_only()))
+    };
+    let mut l = kept_prompts(&[]);
+    l.hold(&inferred("go on"), 2000);
+    assert_eq!(preview_of(&l.finish()), Some((true, true)), "position only");
+    let mut l = kept_prompts(&[]);
+    l.hold(&queued("go on"), 2000);
+    assert_eq!(
+        preview_of(&l.finish()),
+        Some((true, false)),
+        "hint or grey mark"
+    );
+}
+
+#[test]
+fn a_queued_or_inferred_preview_is_no_copy_of_the_start_of_a_kept_prompt() {
+    // `fix` was queued and never delivered as such, `fix the test please` is another prompt.
+    for held in [queued("fix"), inferred("fix")] {
+        let mut l = kept_prompts(&[("fix the test please", 3000)]);
+        l.hold(&held, 2000);
+        let entries = l.finish();
+        let got = shape(&entries);
+        assert!(
+            got.iter().any(|s| s.ends_with(":fix")),
+            "the short prompt was dropped: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn a_sticky_header_is_covered_only_by_the_first_drawn_row_of_a_kept_prompt() {
+    // `fix the test please` fits on one row, its header would read the same, `fix` is another
+    // prompt whose own turn was never kept.
+    let mut l = kept_prompts(&[("fix the test please", 3000)]);
+    l.hold(&sticky("fix"), 3500);
+    let got = shape(&l.finish());
+    assert!(got.iter().any(|s| s.ends_with(":fix")), "{got:?}");
+}
+
+#[test]
+fn a_sticky_header_with_the_first_drawn_row_of_a_wrapped_prompt_is_its_copy() {
+    let mut l = kept_prompts(&[("first row of it\nsecond row of it", 3000)]);
+    l.hold(&sticky("first row of it"), 3500);
+    let entries = l.finish();
+    assert_eq!(users(&entries).len(), 1, "{:?}", shape(&entries));
+}

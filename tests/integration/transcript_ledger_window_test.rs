@@ -677,7 +677,7 @@ fn running_tool_at_jump_is_turn_plus_cut() {
     // The call is certain, its end was never seen: the turn stays and a cut gap follows it.
     let mut l = Ledger::new();
     l.align(
-        &[user("a"), tool(ToolState::Running, "Calling bifrost…")],
+        &[user("a"), tool(ToolState::Running, "Calling toolhub…")],
         1000,
     )
     .unwrap();
@@ -686,7 +686,7 @@ fn running_tool_at_jump_is_turn_plus_cut() {
         shape(&l.finish()),
         vec![
             "User:a",
-            "Tool:Calling bifrost…",
+            "Tool:Calling toolhub…",
             "gap:Cut",
             "gap:Unseen",
             "User:x",
@@ -715,11 +715,11 @@ fn a_running_tool_that_scrolls_off_the_top_is_turn_plus_cut() {
 fn a_running_tool_on_the_last_screen_stays_a_turn() {
     let mut l = Ledger::new();
     l.align(
-        &[user("a"), tool(ToolState::Running, "Calling bifrost…")],
+        &[user("a"), tool(ToolState::Running, "Calling toolhub…")],
         1000,
     )
     .unwrap();
-    assert_eq!(shape(&l.finish()), vec!["User:a", "Tool:Calling bifrost…"]);
+    assert_eq!(shape(&l.finish()), vec!["User:a", "Tool:Calling toolhub…"]);
 }
 
 #[test]
@@ -743,7 +743,7 @@ fn the_cut_gap_after_a_running_tool_is_counted_as_an_added_gap() {
     // Leaving the screen with a jump: the cut gap and the unseen gap.
     let mut l = Ledger::new();
     l.align(
-        &[user("a"), tool(ToolState::Running, "Calling bifrost…")],
+        &[user("a"), tool(ToolState::Running, "Calling toolhub…")],
         1000,
     )
     .unwrap();
@@ -1139,22 +1139,22 @@ fn calls(text: &str) -> Vec<String> {
 
 #[test]
 fn a_running_call_and_its_finished_form_are_one_block_when_the_call_is_unique() {
-    // Measured on an archive recording at 6419.6 s: window `Called bifrost`, a long answer,
-    // the prompt, the running `Calling bifrost…`, page: the prompt, `Called bifrost`, a new
-    // answer. The labels differ, so the page tied with the older `Called bifrost` and was
+    // Measured on an archive recording at 6419.6 s: window `Called toolhub`, a long answer,
+    // the prompt, the running `Calling toolhub…`, page: the prompt, `Called toolhub`, a new
+    // answer. The labels differ, so the page tied with the older `Called toolhub` and was
     // skipped for the rest of the recording.
     let mut l = Ledger::new();
     let before = [
-        done("Called bifrost"),
+        done("Called toolhub"),
         answer("a long answer"),
         user("/caveman the tickets"),
-        tool(ToolState::Running, "Calling bifrost…"),
+        tool(ToolState::Running, "Calling toolhub…"),
     ];
     l.align_keyed(&before, 1000, &calls).unwrap();
     l.align_keyed(&before, 1100, &calls).unwrap();
     let after = [
         user("/caveman the tickets"),
-        done("Called bifrost"),
+        done("Called toolhub"),
         answer("I tightened all 5 tickets"),
     ];
     l.align_keyed(&after, 2000, &calls).unwrap();

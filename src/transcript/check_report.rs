@@ -19,6 +19,12 @@ pub struct CheckReport {
     /// Prompts, answer parts and calls of the transcript that lie between two adjacent matched
     /// turns and are drawn nowhere (ADR 8, decision 36).
     pub missing: u64,
+    /// Pre-start items the screen does not prove were drawn: not missing, counted on their own
+    /// (ADR 8, exclusions).
+    pub pre_start_unproven: u64,
+    /// Items the missing rule left out, per reason (never-drawn, group-run, after-recording), and
+    /// the pre-start items it counted because the screen proves them (counted-proven-on-screen).
+    pub missing_excluded: BTreeMap<&'static str, u64>,
     /// Tool rows whose command is cut to less than the program and one word, neither matched nor
     /// wrong (ADR 8, decision 39).
     pub unverified: u64,
@@ -27,10 +33,20 @@ pub struct CheckReport {
     pub earlier_version_gaps: u64,
     /// Queue preview gaps whose text a later kept user turn has too, not duplicates (decision 54).
     pub queued_preview_gaps: u64,
+    /// Assistant turns that matched a word run of a thinking block, no text part (ADR 8, decision
+    /// 41). Not wrong, drawn thinking looks like an answer.
+    pub answers_from_thinking: u64,
+    /// Queue preview gaps with no delivered user turn whose text is a typed message of the
+    /// transcript: found, neither missing nor wrong.
+    pub queued_preview_found: u64,
     /// From the conversion: rows erased in place within 500 ms of being set (ADR 6.6.1).
     pub erased_unsettled: u64,
     /// From the conversion: settled rows overwritten with other text that shows nowhere else.
     pub overwritten_vanished: u64,
+    /// One JSON line per prompt, answer part and call of the transcript: where it is in the
+    /// output (`turn`, `gap` or `none`), for the loss gauge. Read only, the check result does not
+    /// depend on it.
+    pub coverage: Vec<String>,
     /// One line per wrong turn, duplicate, stale tool or wrong flag, for whoever investigates.
     pub problems: Vec<String>,
 }
@@ -50,13 +66,14 @@ impl CheckReport {
     pub fn line(&self) -> String {
         let gap = |name: &str| self.gaps.get(name).copied().unwrap_or(0);
         format!(
-            "check: prompts {}/{} answers {}/{} tools {}/{} wrong {} duplicates {} stale-running {} gaps collapsed={} cut={} unseen={} unclassified={} redrawn={} redrawn-turns {} wrong-flags {} missing-flags {} missing {} erased-unsettled {} overwritten-vanished {} unverified {} earlier-version-gaps {} queued-preview-gaps {}",
+            "check: prompts {}/{} answers {}/{} tools {}/{} wrong {} duplicates {} stale-running {} gaps collapsed={} cut={} unseen={} unclassified={} redrawn={} redrawn-turns {} wrong-flags {} missing-flags {} missing {} erased-unsettled {} overwritten-vanished {} unverified {} earlier-version-gaps {} queued-preview-gaps {} queued-preview-found {} pre-start-unproven {} answers-from-thinking {}",
             self.prompts.0, self.prompts.1, self.answers.0, self.answers.1, self.tools.0, self.tools.1,
             self.wrong, self.duplicates, self.stale_running,
             gap("collapsed"), gap("cut"), gap("unseen"), gap("unclassified"), gap("redrawn"),
             self.redrawn_matched, self.wrong_flags, self.missing_flags, self.missing,
             self.erased_unsettled, self.overwritten_vanished, self.unverified,
-            self.earlier_version_gaps, self.queued_preview_gaps
+            self.earlier_version_gaps, self.queued_preview_gaps, self.queued_preview_found,
+            self.pre_start_unproven, self.answers_from_thinking
         )
     }
 }

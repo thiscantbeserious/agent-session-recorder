@@ -89,6 +89,45 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// The coverage file (`AGR_CHECK_COVERAGE`) must not be a symlink and must not be the recording,
+/// the output, the debug listing or a transcript, under another name or as a hard link.
+fn guard_coverage(
+    path: &Path,
+    input: &Path,
+    output: Option<&str>,
+    check: &[String],
+    unshown: Option<&str>,
+) -> Result<(), String> {
+    let shown = path.display();
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "refusing to write the coverage through a symlink {shown}"
+        ));
+    }
+    let same = |other: &Path| same_file(path, other) || same_inode(path, other);
+    if same(input) {
+        return Err(format!(
+            "refusing to write the coverage over the recording {shown}"
+        ));
+    }
+    if output.is_some_and(|out| same(Path::new(out))) {
+        return Err(format!(
+            "refusing to write the coverage over the output {shown}"
+        ));
+    }
+    if check.iter().any(|t| same(Path::new(t))) {
+        return Err(format!(
+            "refusing to write the coverage over the transcript {shown}"
+        ));
+    }
+    if unshown.is_some_and(|u| same(Path::new(u))) {
+        return Err(format!(
+            "refusing to write the coverage over the debug listing {shown}"
+        ));
+    }
+    Ok(())
+}
+
 fn run(
     file: &str,
     output: Option<&str>,
@@ -117,6 +156,10 @@ fn run(
             ));
         }
     }
+    let coverage = std::env::var_os("AGR_CHECK_COVERAGE").map(std::path::PathBuf::from);
+    if let Some(path) = &coverage {
+        guard_coverage(path, &input, output, check, unshown)?;
+    }
     // Read the transcript first, a missing one fails before anything is printed.
     let transcript = read_chain(check)?;
     let converted = convert_report(&input).map_err(|e| one_line(&e))?;
@@ -133,7 +176,7 @@ fn run(
     }
     converted.notes.iter().for_each(|note| eprintln!("{note}"));
     match transcript {
-        Some(text) => run_check(&converted, &text),
+        Some(text) => run_check(&converted, &text, coverage.as_deref()),
         None => Ok(()),
     }
 }
@@ -154,13 +197,21 @@ fn write_unshown(
 }
 
 /// Match the turns against a Claude Code transcript, print the report, fail on a wrong turn.
-fn run_check(converted: &agr::transcript::Converted, text: &str) -> Result<(), String> {
+fn run_check(
+    converted: &agr::transcript::Converted,
+    text: &str,
+    coverage: Option<&Path>,
+) -> Result<(), String> {
     let report = converted.check(text)?;
     for (text, versions) in &converted.report.versioned {
         let head: String = text.chars().take(70).collect();
         eprintln!("{versions} versions: {head}");
     }
     report.problems.iter().for_each(|p| eprintln!("{p}"));
+    // For the loss gauge: where every item of the transcript is in the output.
+    if let Some(path) = coverage {
+        std::fs::write(path, report.coverage.join("\n")).map_err(|e| e.to_string())?;
+    }
     let lossy = &converted.report.lossy;
     if !lossy.is_empty() {
         let unshown = &converted.report.lossy_unshown;
@@ -174,6 +225,14 @@ fn run_check(converted: &agr::transcript::Converted, text: &str) -> Result<(), S
             })
             .collect();
         eprintln!("rows not kept: {}", rows.join(", "));
+    }
+    if !report.missing_excluded.is_empty() {
+        let kinds: Vec<String> = report
+            .missing_excluded
+            .iter()
+            .map(|(k, n)| format!("{k} {n}"))
+            .collect();
+        eprintln!("missing left out: {}", kinds.join(", "));
     }
     let dropped = &converted.report.dropped;
     if !dropped.is_empty() {

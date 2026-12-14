@@ -3,6 +3,7 @@
 //! Every function matches the whole row, never a prefix: a row that only looks similar is not
 //! chrome and stays unknown. Each cites the measured shape in a comment.
 
+use super::markers::is_prompt_bg;
 use crate::terminal::{CellStyle, Color};
 use crate::transcript::Row;
 
@@ -135,14 +136,27 @@ fn phase(p: &mut P) -> bool {
     true
 }
 
-/// `running Stop hooks… 1/2`
+/// The hook status messages measured in the decision 40 sample (the ponytail plugin of one user).
+const HOOK_MESSAGES: [&str; 2] = ["Tracking ponytail mode...", "Loading ponytail mode..."];
+
+/// `running Stop hooks… 1/2`, `running Stop hook` or a measured hook status message with its count,
+/// `Tracking ponytail mode...… 1/2` (measured in the decision 40 sample, ADR 3.4).
 fn running(p: &mut P) -> bool {
-    p.eat("running ")
-        && !p.take_while(char::is_alphanumeric).is_empty()
-        && (p.eat(" hooks… ") || p.eat(" hook… "))
-        && p.digits()
-        && p.eat("/")
-        && p.digits()
+    if p.eat("running ") {
+        if p.take_while(char::is_alphanumeric).is_empty() {
+            return false;
+        }
+        if p.0.starts_with(" hook ·") || p.0 == " hook" {
+            return p.eat(" hook");
+        }
+        return (p.eat(" hooks… ") || p.eat(" hook… ")) && count_of(p);
+    }
+    HOOK_MESSAGES.iter().any(|m| p.eat(m)) && p.eat("… ") && count_of(p)
+}
+
+/// `1/2`
+fn count_of(p: &mut P) -> bool {
+    p.digits() && p.eat("/") && p.digits()
 }
 
 /// The part in brackets: first an elapsed time or the running hooks, then `· tokens`, `· phase`
@@ -163,16 +177,68 @@ fn spinner_suffix(p: &mut P) -> bool {
     }
 }
 
-/// Column 0, a spinner glyph, a verb and `…`, optional bracket. Any colour, it animates (3.4).
+/// Column 0, a spinner glyph, a verb and `…`, optional bracket. Any colour, it animates (3.4). The
+/// row may be cut at the width, after a complete part of the bracket and an optional ` ·`.
 pub fn is_spinner(text: &str) -> bool {
     let mut p = P(text);
     if !(p.eat_any("✻✶✳✢✽·") && p.eat(" ")) {
         return false;
     }
-    if !(p.eat("Compacting conversation") || !p.word().is_empty()) || !p.eat("…") {
+    if !(p.eat("Compacting conversation") || verb(&mut p)) || !p.eat("…") {
         return false;
     }
-    p.done() || (p.eat(" (") && spinner_suffix(&mut p) && p.eat(")") && p.done())
+    if p.done() {
+        return true;
+    }
+    if !(p.eat(" (") && spinner_suffix(&mut p)) {
+        return false;
+    }
+    (p.eat(")") || p.eat(" ·") || p.0.is_empty()) && p.done()
+}
+
+/// The verb of a spinner: letters, with `-` or `'` inside (`Dilly-dallying`, `Beboppin'`).
+fn verb(p: &mut P) -> bool {
+    let word = p.take_while(|c| c.is_alphabetic() || c == '-' || c == '\'');
+    word.starts_with(char::is_alphabetic)
+}
+
+/// `✻ 503 no healthy upstream · Retrying in 13s · attempt 8/10` or `✻ Waiting for API response ·
+/// will retry in 4m 11s · check your network`: what Claude Code says while it retries a request
+/// (measured in the decision 40 sample, ADR 3.4).
+pub fn is_retry_notice(text: &str) -> bool {
+    let Some(body) = text.strip_prefix(['✻', '✶', '✳', '✢', '✽', '·']) else {
+        return false;
+    };
+    let Some(body) = body.strip_prefix(' ') else {
+        return false;
+    };
+    let parts: Vec<&str> = body.split(" · ").collect();
+    let after = |part: &str, lead: &str| {
+        let mut p = P(part.strip_prefix(lead).unwrap_or("\0"));
+        p.duration() && p.done()
+    };
+    match parts[..] {
+        [what, wait, attempt] if is_http_trouble(what) && wait.starts_with("Retrying in ") => {
+            let mut a = P(attempt.strip_prefix("attempt ").unwrap_or("\0"));
+            after(wait, "Retrying in ") && count_of(&mut a) && a.done()
+        }
+        ["Waiting for API response", wait, advice] => {
+            after(wait, "will retry in ") && advice == "check your network"
+        }
+        _ => false,
+    }
+}
+
+/// `503 no healthy upstream`: a status number and the message of the measured retry.
+fn is_http_trouble(what: &str) -> bool {
+    what.strip_suffix(" no healthy upstream")
+        .is_some_and(|code| !code.is_empty() && code.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// `thought for 6s)`: the tail of a spinner row that the terminal wrapped onto its own row.
+pub fn is_spinner_tail(text: &str) -> bool {
+    let mut p = P(text);
+    p.eat("thought for ") && p.duration() && p.eat(")") && p.done()
 }
 
 /// `[Monday ]11:20 PM`
@@ -386,6 +452,17 @@ pub fn is_hook_timeout_note(trimmed: &str) -> bool {
         && tail == "output discarded. Raise the hook's \"timeout\" to allow more time."
 }
 
+/// Grey, any indent, exactly `new task? /clear to save 381.7k tokens`: the hint Claude Code draws on
+/// the row above the input box of a long session (measured on 9 archive recordings, 3.4).
+pub fn is_new_task_hint(row: &Row) -> bool {
+    let mut p = P(row.text.trim_start());
+    first_fg(&row.first) == Some(GREY)
+        && p.eat("new task? /clear to save ")
+        && p.number()
+        && p.eat(" tokens")
+        && p.done()
+}
+
 /// `Running 1 shell command…` or `Running 2 shell commands · 3s…`, the whole row without its dot
 /// (the dot blinked off in the first frame, there is no frame before to restore it from). Only a
 /// running shell group, with a count of at least 1, whole row.
@@ -408,6 +485,17 @@ pub fn is_running_group_text(trimmed: &str) -> bool {
         && (tail == "shell command" || tail == "shell commands")
 }
 
+/// The count of shell calls a group row names: `Running 2 shell commands…`, `Ran 1 shell
+/// command`, `Called toolhub, ran 2 shell commands`.
+pub fn shell_count(row: &str) -> Option<u32> {
+    let words: Vec<&str> = row.split_whitespace().collect();
+    words.windows(4).find_map(|w| {
+        let verb = matches!(w[0].to_lowercase().as_str(), "ran" | "running");
+        let what = w[2] == "shell" && w[3].trim_end_matches([',', '…']).starts_with("command");
+        (verb && what).then(|| w[1].parse().ok()).flatten()
+    })
+}
+
 fn is_counter(tail: &str) -> bool {
     tail.split(' ').all(|part| {
         let digits = part.trim_end_matches(['s', 'm', 'h']);
@@ -417,17 +505,40 @@ fn is_counter(tail: &str) -> bool {
     })
 }
 
+/// A prompt row whose text is grey `Rgb(153,153,153)` on the prompt background: a message typed
+/// while the agent works, white from the moment it is delivered (ADR 3.4, decision 55).
+pub fn is_queued_grey(row: &Row) -> bool {
+    row.after_marker.fg == Color::Rgb(153, 153, 153) && is_prompt_bg(&row.after_marker)
+}
+
+/// A prompt row whose text is white on the prompt background: submitted from idle or delivered.
+pub fn is_submitted_white(row: &Row) -> bool {
+    row.after_marker.fg == Color::Rgb(255, 255, 255) && is_prompt_bg(&row.after_marker)
+}
+
 /// Indent 2 after a blank row, grey, `Thought for 2s` (3.4, 6.5).
 pub fn is_thought(text: &str) -> bool {
     let mut p = P(text.strip_prefix("  ").unwrap_or(""));
     p.eat("Thought for ") && p.duration() && p.done()
 }
 
+const THINKING_TAIL: &str = "·\u{a0}summary";
+
 /// The last row of a thinking summary block ends in a grey ` ·` NBSP `summary` (measured 2026-12-03
 /// on an inline resume, 22 blocks, each equal to a `thinking` entry of the transcript).
 pub fn ends_thinking_summary(text: &str) -> bool {
-    const TAIL: &str = "·\u{a0}summary";
-    text == TAIL || text.ends_with(&format!(" {TAIL}"))
+    text == THINKING_TAIL || text.ends_with(&format!(" {THINKING_TAIL}"))
+}
+
+/// The last visible cell of the row is the measured grey (153,153,153), as the summary tail is.
+pub fn has_grey_end(row: &Row) -> bool {
+    first_fg(&row.last) == Some(GREY)
+}
+
+/// The row without the tail, empty when the row is only the tail.
+pub fn without_thinking_tail(text: &str) -> &str {
+    text.strip_suffix(THINKING_TAIL)
+        .map_or("", |head| head.trim_end())
 }
 
 /// The first row of a task notification: `Background command "x"` or `Agent "x" finished` (measured
@@ -549,13 +660,92 @@ pub fn is_counted_group(text: &str) -> bool {
     p.done()
 }
 
+/// What follows `Calling` names MCP servers: `toolhub`, `Datadog (2)`, `Claude Docs`, `Slack,
+/// Notion 2 times`, each with an optional count and a `, running N shell command` tail. A server
+/// is one word or title-cased words, so `Calling it a day…` is a label, not a group row.
+fn names_servers(rest: &str) -> bool {
+    let list = rest.split(", running ").next().unwrap_or(rest);
+    let list = match list.rsplit_once(' ') {
+        Some((head, unit)) if unit.starts_with("time") => head
+            .rsplit_once(' ')
+            .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(list, |(names, _)| names),
+        _ => list,
+    };
+    let name_ok = |name: &str| {
+        let name = match name.rsplit_once(" (") {
+            Some((head, n)) if n.ends_with(')') => head,
+            _ => name,
+        };
+        let words: Vec<&str> = name.split(' ').collect();
+        !name.is_empty()
+            && (words.len() == 1
+                || words
+                    .iter()
+                    .all(|w| w.starts_with(|c: char| c.is_uppercase())))
+    };
+    list.split(", ").all(name_ok)
+}
+
+/// A running group row is the finished one in the present tense and with a trailing `…`:
+/// `Calling toolhub, running 1 shell command…` for `Called toolhub, ran 1 shell command`,
+/// `Running 2 shell commands…` for `Ran 2 shell commands`. `None` for any other row.
+pub fn group_finished(line: &str) -> Option<String> {
+    let body = line.strip_suffix('…')?;
+    if let Some(rest) = body.strip_prefix("Calling ") {
+        return names_servers(rest)
+            .then(|| format!("Called {}", rest.replace(", running ", ", ran ")));
+    }
+    const PRESENT: [(&str, &str); 6] = [
+        ("alling ", "alled "),
+        ("riting ", "rote "),
+        ("unning ", "an "),
+        ("eading ", "ead "),
+        ("earching for ", "earched for "),
+        ("isting ", "isted "),
+    ];
+    // `calling` and `writing` only count as a clause with a number (`calling X 2 times`,
+    // `writing 2 memories`), `Writing the report…` is a label like any other.
+    let counted = |from: &str, rest: &str| match from {
+        "alling " => rest
+            .rsplit_once(' ')
+            .and_then(|(head, unit)| head.rsplit(' ').next().map(|n| (n, unit)))
+            .is_some_and(|(n, unit)| {
+                n.bytes().all(|b| b.is_ascii_digit()) && !n.is_empty() && unit.starts_with("time")
+            }),
+        "riting " => rest
+            .split(' ')
+            .next()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+        _ => true,
+    };
+    let clause = |c: &str| {
+        let (head, tail) = c.split_at(c.chars().next()?.len_utf8());
+        PRESENT.iter().find_map(|(from, to)| {
+            tail.strip_prefix(from)
+                .filter(|rest| counted(from, rest))
+                .map(|rest| format!("{head}{to}{rest}"))
+        })
+    };
+    body.split(", ")
+        .map(clause)
+        .collect::<Option<Vec<_>>>()
+        .map(|c| c.join(", "))
+}
+
 /// The finished form of a running label, to find the row that replaced it: `Running 3 shell
-/// commands · 4s…` gives `Ran 3 shell command`, `Calling bifrost 2 times…` gives `Called bifrost
+/// commands · 4s…` gives `Ran 3 shell command`, `Calling toolhub 2 times…` gives `Called toolhub
 /// 2 times`, `Reading 1 file…` gives `Read 1 file`, `Searching for 1 pattern…` gives `Searched for
 /// 1 pattern`, `Listing 1 directory…` gives `Listed 1 director`.
 pub fn finished_form(text: &str) -> Option<String> {
     let text = text.strip_suffix(" (ctrl+o to expand)").unwrap_or(text);
     let body = text.split(" · ").next()?.trim_end_matches('…').trim_end();
+    // A compound label names every clause, the finished row has each of them in the past tense.
+    if body.contains(", ") {
+        if let Some(done) = group_finished(&format!("{body}…")) {
+            return Some(done);
+        }
+    }
     if let Some(rest) = body.strip_prefix("Running ") {
         let n = rest.split(' ').next()?;
         return rest
@@ -611,15 +801,71 @@ pub fn banner_version(text: &str) -> Option<String> {
     ok.then(|| version.to_string())
 }
 
-/// `1 new message (click) ↓` or `3 new messages (click) ↓`: the pill Claude Code draws over the
-/// bottom row of the conversation while the user has scrolled up, it may sit inside a text row
-/// (measured on 7 archive recordings, ADR 3.4).
-pub fn has_new_messages_pill(text: &str) -> bool {
-    text.match_indices(" (click) ↓").any(|(at, _)| {
-        let before = &text[..at];
-        let count = before
-            .strip_suffix(" new messages")
-            .or_else(|| before.strip_suffix(" new message"));
-        count.is_some_and(|c| c.ends_with(|d: char| d.is_ascii_digit()))
+/// The hint that stays a few seconds at the right end of the row above the input box:
+/// `copied 28 chars to clipboard`. It hides what the row said.
+pub fn is_clipboard_toast(row: &Row) -> bool {
+    let text = row.text.trim();
+    text.strip_prefix("copied ")
+        .and_then(|rest| rest.strip_suffix(" chars to clipboard"))
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The row is the pill alone: its text is exactly the phrase, nothing hidden under it shows.
+pub fn is_pill_only(row: &Row) -> bool {
+    let text = row.text.trim();
+    is_pill_phrase(text) && row.shaded == text
+}
+
+/// `1 new message (click) ↓`, `3 new messages (click) ↓` or `Jump to bottom (click) ↓`, the whole text.
+fn is_pill_phrase(text: &str) -> bool {
+    let Some(head) = text.strip_suffix(" (click) ↓") else {
+        return false;
+    };
+    let count = head
+        .strip_suffix(" new messages")
+        .or_else(|| head.strip_suffix(" new message"));
+    head == JUMP || count.is_some_and(|c| !c.is_empty() && c.chars().all(|d| d.is_ascii_digit()))
+}
+
+/// What the pill says when nothing new arrived.
+const JUMP: &str = "Jump to bottom";
+
+/// The pill Claude Code draws over the bottom row of the conversation while the user has scrolled
+/// up, white on the dark background of a prompt (measured on one recording at 470 s, 262 times
+/// on a second one and `Jump to bottom (click) ↓` on a third one at 20.8 s, ADR 3.4): `1 new message (click) ↓`, `3 new messages (click) ↓` or
+/// `Jump to bottom (click) ↓`. It may sit inside a row that is dark as a whole (a prompt, a table),
+/// so the phrase has to be in the shaded cells. The same words on the default background are text.
+pub fn has_new_messages_pill(row: &Row) -> bool {
+    pill_in_shade(row).is_some()
+}
+
+/// The pill phrase as the shaded cells of the row hold it.
+fn pill_in_shade(row: &Row) -> Option<&str> {
+    const TAIL: &str = " (click) ↓";
+    row.shaded.match_indices(TAIL).find_map(|(at, _)| {
+        let before = &row.shaded[..at];
+        let start = if before.ends_with(JUMP) {
+            at - JUMP.len()
+        } else {
+            let count = before
+                .strip_suffix(" new messages")
+                .or_else(|| before.strip_suffix(" new message"))?;
+            let digits = count.trim_end_matches(|d: char| d.is_ascii_digit()).len();
+            (digits < count.len()).then_some(digits)?
+        };
+        Some(&row.shaded[start..at + TAIL.len()])
+    })
+}
+
+/// The words of a row the pill is drawn into, before and after the pill: what the row still
+/// shows of its own text (the pill sits at the end or inside, `0to8p4v` at 5512.2 s). When the
+/// text does not hold the phrase, nothing says which words are the row's: all of them are the
+/// words before. `None` when the row holds no pill.
+pub fn around_pill(row: &Row) -> Option<(String, String)> {
+    let phrase = pill_in_shade(row)?;
+    let text = row.text.trim_end();
+    Some(match text.split_once(phrase) {
+        Some((before, after)) => (before.trim_end().to_string(), after.trim().to_string()),
+        None => (text.to_string(), String::new()),
     })
 }

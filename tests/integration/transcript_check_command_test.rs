@@ -319,3 +319,19 @@ fn a_label_row_leaves_a_call_in_its_window_that_a_later_own_row_claims() {
     let r = check_against(&entries, &lines.concat(), START_MS, START_MS + 600_000).unwrap();
     assert_eq!(r.unverified, 0, "{}\n{:?}", r.line(), r.problems);
 }
+
+#[test]
+fn a_label_that_reads_like_a_group_row_without_an_mcp_call_is_label_only() {
+    // `Called tests` names no server of the transcript, it is a running label with a Bash call
+    // in its window (decision 51). With an MCP call of that server it stays a group row.
+    let bash_only = [typed("go", 1), bash("b1", "ls", 2), tool_result("b1", 3)];
+    let r = label_check(&["go", "Called tests"], &bash_only);
+    assert_eq!((r.wrong, r.unverified), (0, 1), "{}", r.line());
+    let mcp = [
+        typed("go", 1),
+        tool_use("m1", "mcp__tests__run", serde_json::json!({"q": "a"}), 2),
+        tool_result("m1", 3),
+    ];
+    let r = label_check(&["go", "Called tests"], &mcp);
+    assert_eq!(r.unverified, 0, "{}", r.line());
+}

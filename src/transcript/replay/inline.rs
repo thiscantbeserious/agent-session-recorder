@@ -20,6 +20,8 @@ pub(super) struct Inline {
     pub erased: Vec<(usize, Row, u64)>,
     /// Rows overwritten with other text, not a longer or shorter version of it.
     pub overwritten: Vec<(usize, Row, u64)>,
+    /// Every distinct row text the screen showed, trimmed (the check tells what was on screen).
+    pub seen: std::collections::HashSet<String>,
 }
 
 /// One text is the other with more or less at the end: the row grew, or was cut shorter.
@@ -46,6 +48,7 @@ impl Inline {
             pending: Vec::new(),
             erased: Vec::new(),
             overwritten: Vec::new(),
+            seen: std::collections::HashSet::new(),
         }
     }
 
@@ -79,6 +82,9 @@ impl Inline {
                     let new = Row::from_cells(cells);
                     let old = std::mem::replace(&mut self.rows[r], new);
                     let new = &self.rows[r].text;
+                    if !new.is_empty() {
+                        self.seen.insert(new.trim().to_string());
+                    }
                     if new.is_empty() && !old.text.is_empty() {
                         self.erased.push((r, old, record.ms));
                     } else if !old.text.is_empty() && !is_version(&old.text, new) {

@@ -53,10 +53,12 @@ impl Replay<'_> {
     }
 
     fn feed_follow(&mut self, block: &Block, time_ms: u64) -> Result<(), String> {
+        let mut block = block.clone();
+        self.resolve_grey(&mut block);
         if block.repeat.is_some() {
-            self.ledger.hold(block, time_ms);
+            self.ledger.hold(&block, time_ms);
         } else {
-            self.ledger.follow(std::slice::from_ref(block), time_ms)?;
+            self.ledger.follow(std::slice::from_ref(&block), time_ms)?;
         }
         self.report.blocks_fed += 1;
         self.look_for_resume();
@@ -92,9 +94,37 @@ impl Replay<'_> {
     /// A frame ended with these rows on screen: a resuming spinner opens a redraw burst, an idle
     /// input box closes it (ADR 6.7).
     pub(super) fn watch_burst(&mut self, rows: &[Row]) {
+        self.watch_resuming(rows);
+        self.watch_idle(rows);
+    }
+
+    /// A resuming spinner on the screen opens a redraw burst, a frame that is no page included.
+    pub(super) fn watch_resuming(&mut self, rows: &[Row]) {
         if self.agent.is_resuming(rows) {
+            self.loading_seen = true;
             self.ledger.trigger_redraw_at(self.now_ms);
-        } else if self.agent.input_idle(rows) {
+        }
+    }
+
+    /// The input box waits for the user. A loading row was on screen and is gone: a resumed
+    /// session without history stops at a banner and an empty input box, nothing more is drawn.
+    pub(super) fn idle_now(&self, rows: &[Row]) -> bool {
+        let loaded = self.loading_seen && self.agent.input_empty(rows);
+        !self.agent.is_resuming(rows) && (self.agent.input_idle(rows) || loaded)
+    }
+
+    /// An idle input box closes the burst. Only a page that was read or an inline row does it:
+    /// a frame that is skipped has its history read later, and those blocks are still the redraw
+    /// (ADR 6.7).
+    pub(super) fn watch_idle(&mut self, rows: &[Row]) {
+        let idle = self.idle_now(rows);
+        self.close_burst(idle);
+    }
+
+    /// Closes the open burst when the screen was idle.
+    pub(super) fn close_burst(&mut self, idle: bool) {
+        if idle {
+            self.loading_seen = false;
             self.ledger.end_burst(self.now_ms);
         }
     }

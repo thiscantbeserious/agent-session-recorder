@@ -7,10 +7,12 @@
 //! counts close in every build (ADR 7.3), a count that does not close is a hard error.
 
 mod matching;
+mod overlay;
 mod retire;
 mod window;
 
 use super::{Block, BlockKind, Entry, PlainGap, Repeat, ToolState, TurnRole};
+pub(crate) use matching::screen_row_identity;
 use matching::{collapse, equal, Cand, Key};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -18,8 +20,9 @@ enum Gap {
     Plain(PlainGap),
     Unclassified(String),
     /// A prompt that looks queued by its position alone: never a turn, never dropped, `--check`
-    /// reports it apart when a later kept prompt equals it (decision 54).
-    Preview(String),
+    /// reports it apart when a later kept prompt equals it (decision 54). The flag is true when
+    /// the position alone made it a preview, with no hint row and no grey text.
+    Preview(String, bool),
     /// The rows of a cut block (ADR 8, decision 38): no entry when a turn holds them, an
     /// unclassified gap with them otherwise, a plain `cut` gap when none were seen.
     Cut(String),
@@ -40,9 +43,47 @@ struct Item {
     frames: u32,
     /// How many different texts it had in the window.
     versions: u32,
+    /// The window block it was (`Live.id`), `None` for a gap.
+    id: Option<u64>,
+}
+
+/// A replaced block whose fate is settled at the end.
+#[derive(Clone)]
+struct Listed {
+    /// When it was first seen.
+    time_ms: u64,
+    text: String,
+    /// It was a running tool.
+    running: bool,
+    /// The window block it was an earlier version of.
+    owner: Option<u64>,
+    /// How often these rows were drawn, vanished in between.
+    drawings: u32,
+}
+
+/// A settled turn that a page did not show and that went into the history as a gap. It is the
+/// last item (or one of the last), so a later page that shows it again at the same place takes it
+/// back as one block (`restore_ghosts`).
+struct Ghost {
+    /// Where its gap sits in `items`.
+    index: usize,
+    live: Live,
+    /// The window block that stood before it, its collapsed text.
+    prev: Option<String>,
+    /// The slide that retired it, ghosts of one slide are kept together.
+    slide: u64,
+}
+
+/// One text a prompt was drawn with and the frames it stood.
+#[derive(Clone)]
+struct View {
+    block: Block,
+    key: Key,
+    frames: u32,
 }
 
 /// A block of the latest page, not committed yet. It keeps the time it was first seen.
+#[derive(Clone)]
 struct Live {
     block: Block,
     key: Key,
@@ -55,6 +96,14 @@ struct Live {
     frames: u32,
     /// The number of different texts the block has had.
     versions: u32,
+    /// The shortest text of this block that a page showed after a longer one: the text un-grew,
+    /// so what came after it was never part of the block (a dotless label glued to an answer).
+    base: Option<String>,
+    /// A prompt drawn in other views of its text (cut, glued, drawn in part): every distinct text
+    /// with the frames it stood. The text that stood longest is the turn, the others are gaps.
+    views: Vec<View>,
+    /// Which block it is, kept by every new version, so an exit from the window can be checked.
+    id: u64,
 }
 
 /// A redraw burst (ADR 6.7) opens at a resume trigger and closes at the first frame with an idle
@@ -125,13 +174,16 @@ pub struct Counts {
 /// text, or `uncategorised`: that one comes out as an unclassified gap with its text.
 /// A kept block: its collapsed text, whether it is collapsed, its first row and the time it was
 /// first seen.
-type Kept = (String, bool, String, u64);
+type Kept = (String, bool, String, u64, bool);
 
 /// Names the chrome rule a text of a replaced block belongs to.
 pub type ChromeRule<'a> = &'a dyn Fn(&str) -> Option<&'static str>;
 
 /// The text that identifies the call a progress row belongs to, when it names one.
 pub type CallKey<'a> = &'a dyn Fn(&str) -> Vec<String>;
+
+/// How many calls the first row of a tool block says ran, when it counts them.
+pub type CallCount<'a> = &'a dyn Fn(&str) -> Option<u32>;
 
 pub struct Finished {
     pub entries: Vec<Entry>,
@@ -141,8 +193,15 @@ pub struct Finished {
 
 pub struct Ledger {
     items: Vec<Item>,
+    /// (answer text, first row of the tool block drawn right after it on the same page): the proof
+    /// that a trailing paragraph of that answer is the tool's label.
+    labels: HashSet<(String, String)>,
     window: Vec<Live>,
     cursor: usize,
+    /// Gaps of a reprint not yet in `items`, each with the index of the item it goes before,
+    /// indexes never decrease. `cursor` counts only `items` while this is not empty. Every entry
+    /// that reads `items` calls `settle_gaps` first.
+    staged: Vec<(usize, Item)>,
     burst: Burst,
     settle: u32,
     /// When the input box was idle, a trigger found late (a `/resume` block seen only when it
@@ -151,10 +210,11 @@ pub struct Ledger {
     counts: Counts,
     /// Rows with text that a page or a window block did not keep, per rule (ADR 7.3).
     lossy: BTreeMap<&'static str, HashMap<String, Dropped>>,
-    /// The collapsed texts of replaced blocks that have an item already.
-    dropped_seen: HashSet<String>,
+    /// The collapsed texts of replaced blocks that have an item already, per window block when the
+    /// replaced block is a version of one.
+    dropped_seen: HashSet<(Option<u64>, String)>,
     /// Those replaced blocks with the time they were first seen, in the order they were replaced.
-    dropped_list: Vec<(u64, String)>,
+    dropped_list: Vec<Listed>,
     /// Prompts that may repeat another prompt, decided when the conversion ends.
     maybe: Vec<(Block, u64, u64)>,
     /// Calls of `align` and `follow` so far, prompt blocks that entered so far, and per
@@ -180,12 +240,32 @@ pub struct Ledger {
     held: HashSet<String>,
     /// The blocks of the last page when it was skipped, they become gaps if it stays the last.
     skipped_last: Option<(Vec<Block>, u64)>,
-    /// Unknown rows of skipped dialog pages, they become gaps when a page moves on.
-    dialog: Vec<(Block, u64)>,
+    /// Blocks of overlay pages, once per key (ledger/overlay.rs).
+    overlay: Vec<overlay::Seen>,
+    /// Chains of overlay frames, resolved at the end.
+    strips: Vec<overlay::Strip>,
+    overlay_keys: HashMap<overlay::StoreKey, usize>,
+    /// Pages the window placed so far: the episode of a dialog page, a dialog seen again after a
+    /// placed page is another dialog (ADR 58.9).
+    placed_pages: u64,
     /// Blocks that are new since the last `take_new_blocks`.
     fresh: Vec<(Block, u64)>,
     /// The recording ended, the window is committed as it stands.
     ending: bool,
+    /// Settled turns gapped by the last slide that retired some, see `Ghost`.
+    ghosts: Vec<Ghost>,
+    /// Slides so far.
+    slides: u64,
+    /// The next `Live.id`.
+    next_id: u64,
+    /// Text of the blocks the last slide that moved something committed above the run.
+    scrolled: Vec<String>,
+    /// Blocks that left the window by a named path: committed, retired as a gap or replaced.
+    exited: HashSet<u64>,
+    /// The text of every block when it entered the window, to name one that left silently.
+    seen: HashMap<u64, String>,
+    /// Blocks that left the window by no named path: their text, a loss that nobody sees.
+    silent: Vec<String>,
 }
 
 impl Default for Ledger {
@@ -205,8 +285,10 @@ impl Ledger {
         Self {
             settle: frames,
             items: Vec::new(),
+            labels: HashSet::new(),
             window: Vec::new(),
             cursor: 0,
+            staged: Vec::new(),
             burst: Burst::Idle,
             idle: Vec::new(),
             counts: Counts::default(),
@@ -225,14 +307,43 @@ impl Ledger {
             cut_pending: false,
             held: HashSet::new(),
             skipped_last: None,
-            dialog: Vec::new(),
+            overlay: Vec::new(),
+            strips: Vec::new(),
+            overlay_keys: HashMap::new(),
+            placed_pages: 0,
             fresh: Vec::new(),
             ending: false,
+            ghosts: Vec::new(),
+            slides: 0,
+            next_id: 0,
+            scrolled: Vec::new(),
+            exited: HashSet::new(),
+            seen: HashMap::new(),
+            silent: Vec::new(),
         }
+    }
+
+    /// The text of every block that left the live window without a commit, a gap or a replaced
+    /// rule (ADR 6.4.1). It must stay empty: nothing a page showed may vanish.
+    pub fn silent_exits(&self) -> &[String] {
+        &self.silent
     }
 
     pub fn counts(&self) -> &Counts {
         &self.counts
+    }
+
+    /// The collapsed text of every block a rule dropped, once each: what the recording drew that
+    /// the output may not hold.
+    pub fn dropped_texts(&self) -> Vec<String> {
+        let mut all: Vec<String> = self
+            .lossy
+            .values()
+            .flat_map(|m| m.keys().cloned())
+            .collect();
+        all.sort();
+        all.dedup();
+        all
     }
 
     /// Rows with text that were not kept, per named rule, every time a page dropped them.
@@ -244,35 +355,42 @@ impl Ledger {
     }
 
     /// Per rule: the rows of the distinct dropped texts that no block of the ledger or the live
-    /// window holds, so the output shows them nowhere.
-    pub fn lossy_unshown(&self) -> BTreeMap<&'static str, u64> {
-        self.lossy_texts()
-            .into_iter()
-            .map(|(rule, texts)| (rule, texts.iter().map(|t| t.rows).sum()))
+    /// window holds, so the output shows them nowhere. `texts` is `lossy_texts`, computed once.
+    pub fn lossy_unshown(
+        texts: &BTreeMap<&'static str, Vec<Unshown>>,
+    ) -> BTreeMap<&'static str, u64> {
+        texts
+            .iter()
+            .map(|(rule, texts)| (*rule, texts.iter().map(|t| t.rows).sum()))
             .collect()
     }
 
     /// Per rule: the distinct dropped texts that no block of the ledger or the live window holds,
     /// in text order, for the debug listing.
     pub fn lossy_texts(&self) -> BTreeMap<&'static str, Vec<Unshown>> {
+        debug_assert!(self.staged.is_empty(), "close the ledger first");
         let held: Vec<String> = self
             .items
             .iter()
             .filter_map(|i| match &i.body {
                 Body::Block { block, .. } => Some(collapse(&block.text)),
-                Body::Gap(Gap::Unclassified(t) | Gap::Preview(t) | Gap::Cut(t)) => {
+                Body::Gap(Gap::Unclassified(t) | Gap::Preview(t, _) | Gap::Cut(t)) => {
                     Some(collapse(t))
                 }
                 Body::Gap(Gap::Plain(_)) => None,
             })
             .chain(self.window.iter().map(|l| collapse(&l.block.text)))
             .collect();
+        // One search over all held texts: a collapsed text has no line break, so a match in the
+        // joined texts is a match inside one held text, the same rule as one search per text.
+        let joined = held.join("\n");
+        let in_held = |text: &str| !held.is_empty() && joined.contains(text);
         self.lossy
             .iter()
             .map(|(rule, texts)| {
                 let mut listed: Vec<Unshown> = texts
                     .iter()
-                    .filter(|(text, _)| !held.iter().any(|h| h.contains(text.as_str())))
+                    .filter(|(text, _)| !in_held(text))
                     .map(|(text, d)| Unshown {
                         text: text.clone(),
                         rows: d.rows,
@@ -285,6 +403,17 @@ impl Ledger {
                 (*rule, listed)
             })
             .collect()
+    }
+
+    /// A row the scroll strip did not keep, under its named rule (replay/scroll.rs).
+    pub fn drop_strip_row(&mut self, rule: &'static str, text: &str) {
+        let block = Block {
+            kind: BlockKind::Unknown,
+            text: text.to_string(),
+            collapsed: false,
+            repeat: None,
+        };
+        self.drop_rows(rule, &block);
     }
 
     /// The rows of `block` were not kept under `rule`.
@@ -369,6 +498,13 @@ impl Ledger {
         matches!(self.burst, Burst::Open { .. })
     }
 
+    /// An idle input box was seen at `at_ms`, a trigger found later ends at the first one after it.
+    pub fn note_idle(&mut self, at_ms: u64) {
+        if self.idle.last() != Some(&at_ms) {
+            self.idle.push(at_ms);
+        }
+    }
+
     /// The input box is idle at `at_ms`: the redraw that is open ends there.
     pub fn end_burst(&mut self, at_ms: u64) {
         if self.idle.last() != Some(&at_ms) {
@@ -381,6 +517,7 @@ impl Ledger {
 
     /// The scrollback was cleared, the history is reprinted from its first entry next.
     pub fn scrollback_cleared(&mut self) {
+        self.settle_gaps();
         self.cursor = 0;
     }
 
@@ -406,6 +543,7 @@ impl Ledger {
         let at = self.cursor.min(self.items.len());
         self.cursor = at;
         if at == self.items.len() {
+            self.settle_gaps();
             self.push_block(&cand, time_ms, redrawn);
             self.cursor = self.items.len();
             return;
@@ -415,11 +553,12 @@ impl Ledger {
                 self.counts.matched += 1;
                 self.cursor = at + 1;
             }
-            // The gap goes in before the item at the cursor and the cursor moves past it.
+            // The gap goes in before the item at the cursor and the cursor moves past it: the
+            // gap is staged before the item, which stays under the cursor (see `staged`).
             _ => {
                 self.counts.gapped += 1;
                 let gap = Gap::Unclassified(cand.block.text.clone());
-                self.items.insert(
+                self.staged.push((
                     at,
                     Item {
                         time_ms,
@@ -427,11 +566,33 @@ impl Ledger {
                         body: Body::Gap(gap),
                         frames: u32::MAX,
                         versions: 1,
+                        id: None,
                     },
-                );
-                self.cursor = at + 1;
+                ));
             }
         }
+    }
+
+    /// The staged gaps go into `items` in one pass, in the order one insert each would give, and
+    /// the cursor moves past them.
+    pub(super) fn settle_gaps(&mut self) {
+        if self.staged.is_empty() {
+            return;
+        }
+        let staged = std::mem::take(&mut self.staged);
+        self.cursor += staged.len();
+        // Only the tail from the first gap on is moved.
+        let first = staged[0].0.min(self.items.len());
+        let tail = self.items.split_off(first);
+        self.items.reserve(tail.len() + staged.len());
+        let mut gaps = staged.into_iter().peekable();
+        for (i, item) in tail.into_iter().enumerate() {
+            while gaps.peek().is_some_and(|(at, _)| *at == first + i) {
+                self.items.extend(gaps.next().map(|(_, gap)| gap));
+            }
+            self.items.push(item);
+        }
+        self.items.extend(gaps.map(|(_, gap)| gap));
     }
 
     fn page_in_burst(&mut self, time_ms: u64) -> bool {
@@ -472,6 +633,7 @@ impl Ledger {
             body,
             frames: u32::MAX,
             versions: 1,
+            id: None,
         });
         self.fresh.push((cand.block.clone(), time_ms));
         self.counts.new += 1;
@@ -480,7 +642,48 @@ impl Ledger {
     /// The same with the classification of dropped rows (decision 40): see `Finished`. `chrome`
     /// names the rule when a text is chrome.
     pub fn finish_with(self, chrome: ChromeRule, key: CallKey) -> Finished {
-        self.finish_all(Some((chrome, key)))
+        self.finish_counted(chrome, key, &|_| None)
+    }
+
+    /// The same, and a tool block whose first row counts more calls than versions were noted for
+    /// it gets the repeated drawings of its rows as versions too (`count_repeats`).
+    pub fn finish_counted(self, chrome: ChromeRule, key: CallKey, count: CallCount) -> Finished {
+        self.finish_all(Some((chrome, key, count)))
+    }
+
+    /// Equal rows drawn again under one label after they vanished are one version, unless the
+    /// label counts more calls than versions were noted: then each repeated drawing, up to the
+    /// missing count, is a version of its own (screen evidence, never text alone).
+    fn count_repeats(
+        &self,
+        listed: &mut Vec<Listed>,
+        count: CallCount,
+        index_of: &HashMap<u64, usize>,
+    ) {
+        let head = |text: &str| text.lines().next().unwrap_or_default().to_string();
+        let mut owners: Vec<u64> = listed.iter().filter_map(|l| l.owner).collect();
+        owners.sort_unstable();
+        owners.dedup();
+        for id in owners {
+            let of: Vec<&Listed> = listed.iter().filter(|l| l.owner == Some(id)).collect();
+            let finished = index_of.get(&id).and_then(|&i| match &self.items[i].body {
+                Body::Block { block, .. } => count(&head(&block.text)),
+                _ => None,
+            });
+            let said = of
+                .iter()
+                .filter_map(|l| count(&head(&l.text)))
+                .chain(finished)
+                .max()
+                .unwrap_or(0);
+            let missing = (said as usize).saturating_sub(of.len());
+            let repeats: Vec<Listed> = of
+                .iter()
+                .flat_map(|l| std::iter::repeat_n((*l).clone(), l.drawings as usize - 1))
+                .take(missing)
+                .collect();
+            listed.extend(repeats);
+        }
     }
 
     /// One entry per item, a collapsed tool is followed by its `collapsed` gap. The live
@@ -497,7 +700,8 @@ impl Ledger {
 
     /// Without `chrome` the replaced blocks are dropped silently, the way they were before the
     /// classification.
-    fn finish_all(mut self, rules: Option<(ChromeRule, CallKey)>) -> Finished {
+    fn finish_all(mut self, rules: Option<(ChromeRule, CallKey, CallCount)>) -> Finished {
+        self.settle_gaps();
         let _ = self.close();
         let mut out = Vec::new();
         let mut versions = Vec::new();
@@ -511,6 +715,7 @@ impl Ledger {
                     block.collapsed,
                     first_row(&block.text),
                     i.time_ms,
+                    matches!(block.kind, BlockKind::Tool(_)),
                 )),
                 _ => None,
             })
@@ -525,22 +730,65 @@ impl Ledger {
                 _ => None,
             })
             .collect();
+        // The item each window block became, by `Live.id`: items go in above others and a
+        // restored block leaves the history, an index taken at commit time would drift.
+        let index_of: HashMap<u64, usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| item.id.map(|id| (id, i)))
+            .collect();
         let mut listed = std::mem::take(&mut self.dropped_list);
-        listed.sort_by_key(|(time, _)| *time);
+        if let Some((_, _, count)) = rules {
+            self.count_repeats(&mut listed, count, &index_of);
+        }
+        // A version of a window block goes right before the item the block became, the others by
+        // time.
+        let owner = |l: &Listed| l.owner.and_then(|id| index_of.get(&id).copied());
+        listed.sort_by_key(|l| (l.time_ms, owner(l).is_none()));
+        let listed: Vec<(Listed, Option<usize>)> = listed
+            .into_iter()
+            .map(|l| {
+                let at = owner(&l);
+                (l, at)
+            })
+            .collect();
         let mut listed = listed.into_iter().peekable();
-        let mut settle = |out: &mut Vec<Entry>, until: Option<u64>| {
-            while let Some((time, text)) = listed.next_if(|(t, _)| until.is_none_or(|u| *t < u)) {
-                let Some((chrome, key)) = rules else { continue };
-                let fate = fate_of(&text, time, chrome, key, &kept);
+        let mut holders: HashMap<(u64, String), HashSet<usize>> = HashMap::new();
+        let mut settle = |out: &mut Vec<Entry>, until: Option<(u64, usize)>| {
+            while let Some((
+                Listed {
+                    time_ms: time,
+                    text,
+                    running,
+                    owner: owner_id,
+                    ..
+                },
+                _,
+            )) = listed.next_if(|(l, at)| {
+                until.is_none_or(|(u, index)| l.time_ms < u || *at == Some(index))
+            }) {
+                let Some((chrome, key, _)) = rules else {
+                    continue;
+                };
+                // Equal copies of one window block's rows: a kept block holds one of them only.
+                let copy = owner_id.map(|id| (id, collapse(&text)));
+                let none = HashSet::new();
+                let taken = copy.as_ref().and_then(|c| holders.get(c)).unwrap_or(&none);
+                let (fate, holder) = fate_of(&text, time, (chrome, key), &kept, taken);
+                if let (Some(c), Some(i)) = (copy, holder) {
+                    holders.entry(c).or_default().insert(i);
+                }
                 *dropped.entry(fate.clone()).or_default() += 1;
                 if fate == "uncategorised" {
                     let seq = out.len() as u64;
-                    out.push(Entry::unclassified(seq, time, &text));
+                    let gap = Entry::unclassified(seq, time, &text);
+                    out.push(if running { gap.running_version() } else { gap });
                 }
             }
         };
-        for item in &self.items {
-            settle(&mut out, Some(item.time_ms));
+        for (index, item) in self.items.iter().enumerate() {
+            settle(&mut out, Some((item.time_ms, index)));
             let seq = out.len() as u64;
             if let Body::Block { block, .. } = &item.body {
                 let turn = !matches!(block.kind, BlockKind::Unknown | BlockKind::Cut);
@@ -564,8 +812,13 @@ impl Ledger {
             match &item.body {
                 Body::Gap(Gap::Plain(reason)) => out.push(Entry::gap(seq, item.time_ms, *reason)),
                 Body::Gap(Gap::Cut(_)) => {}
-                Body::Gap(Gap::Preview(text)) => {
-                    out.push(Entry::unclassified(seq, item.time_ms, text).queue_preview())
+                Body::Gap(Gap::Preview(text, position_only)) => {
+                    let entry = Entry::unclassified(seq, item.time_ms, text).queue_preview();
+                    out.push(if *position_only {
+                        entry.position_only()
+                    } else {
+                        entry
+                    })
                 }
                 Body::Gap(Gap::Unclassified(text)) => {
                     out.push(Entry::unclassified(seq, item.time_ms, text))
@@ -633,6 +886,7 @@ impl Ledger {
                 body: gap,
                 frames: u32::MAX,
                 versions: 1,
+                id: None,
             };
             self.items.insert(at, item);
         }
@@ -641,10 +895,12 @@ impl Ledger {
     /// The recording ended: the live window is committed, the held prompts are settled and the
     /// counts are checked. Calling it again changes nothing.
     pub fn close(&mut self) -> Result<(), String> {
+        self.settle_gaps();
         // What stands on the last screen stayed until the recording ended.
         self.window.iter_mut().for_each(|l| l.frames = u32::MAX);
         self.ending = true;
         self.commit_all();
+        self.resolve_overlay();
         self.settle_tied_news();
         self.gaps_of_skipped_last_page();
         self.settle()
@@ -671,19 +927,22 @@ impl Ledger {
     /// taken in order, each used once. A sticky row pins the latest kept prompt before it. A text
     /// cut with `…` counts only when its prefix names exactly one kept prompt.
     fn settle_maybe(&mut self) {
-        let mut kept: Vec<(u64, String)> = self
+        let mut kept_rows: Vec<(u64, String, String)> = self
             .items
             .iter()
             .filter_map(|i| match &i.body {
                 Body::Block { block, .. }
                     if block.kind == BlockKind::User && block.repeat.is_none() =>
                 {
-                    Some((i.time_ms, collapse(&block.text)))
+                    Some((i.time_ms, collapse(&block.text), first_row(&block.text)))
                 }
                 _ => None,
             })
             .collect();
-        kept.sort_by_key(|(t, _)| *t);
+        kept_rows.sort_by_key(|(t, _, _)| *t);
+        // The first drawn row of each kept prompt, in step with `kept`.
+        let first_rows: Vec<String> = kept_rows.iter().map(|(_, _, f)| f.clone()).collect();
+        let kept: Vec<(u64, String)> = kept_rows.into_iter().map(|(t, k, _)| (t, k)).collect();
         let held = std::mem::take(&mut self.maybe);
         self.counts.held -= held.len() as u64;
         let mut seen: HashSet<(Repeat, String, u64)> = HashSet::new();
@@ -751,7 +1010,10 @@ impl Ledger {
                     let cut = block.text.trim_end().ends_with('…');
                     let pinned = kept.iter().rposition(|(t, _)| *t <= *time_ms);
                     if let Some(k) = pinned.filter(|&k| !used[k]) {
-                        if is_copy(&kept[k].1, own, cut) && (!cut || unique(own)) {
+                        // The header shows the first drawn row of the prompt it follows, exactly.
+                        let first_row =
+                            block.repeat == Some(Repeat::Sticky) && first_rows[k] == *own;
+                        if (is_copy(&kept[k].1, own, cut) || first_row) && (!cut || unique(own)) {
                             copies[i] = true;
                             used[k] = true;
                         }
@@ -780,7 +1042,10 @@ impl Ledger {
             // as queued by its position alone is a gap too (decision 54).
             let body = if matches!(block.repeat, Some(Repeat::Inferred | Repeat::Queued)) {
                 self.counts.gapped += 1;
-                Body::Gap(Gap::Preview(block.text.clone()))
+                Body::Gap(Gap::Preview(
+                    block.text.clone(),
+                    block.repeat == Some(Repeat::Inferred),
+                ))
             } else if block.text.trim_end().ends_with('…') {
                 self.counts.gapped += 1;
                 Body::Gap(Gap::Unclassified(block.text.clone()))
@@ -802,6 +1067,7 @@ impl Ledger {
                     body,
                     frames: u32::MAX,
                     versions: 1,
+                    id: None,
                 },
             );
         }
@@ -809,7 +1075,53 @@ impl Ledger {
 
     /// The page is the one before: every block of the window stood one more frame.
     pub fn repeat_frame(&mut self) {
-        self.window.iter_mut().for_each(|l| l.frames += 1);
+        for live in &mut self.window {
+            live.frames += 1;
+            let norm = live.key.norm.clone();
+            if let Some(view) = live.views.iter_mut().find(|v| v.key.norm == norm) {
+                view.frames += 1;
+            }
+        }
+    }
+
+    /// A page that is not placed (an overlay, or a menu drawn over the screen) can show a call the
+    /// window holds as running in its finished state. That is the same call, the window takes the
+    /// finished block, so the call is not committed as a stale running turn at the end.
+    pub fn finish_running_from(&mut self, blocks: &[Block]) {
+        let mut taken: Vec<usize> = Vec::new();
+        for block in blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::Tool(ToolState::Done | ToolState::Failed)))
+        {
+            let finished = matching::row_identity(block);
+            // The same call: the rows of the running block, counter left out, are the first rows
+            // of the finished block. The running block with the most rows is the best fit, a
+            // label alone is the start of every finished block with that label.
+            let at = self
+                .window
+                .iter()
+                .enumerate()
+                .filter(|(i, l)| {
+                    let rows = matching::row_identity(&l.block);
+                    !l.committed
+                        && !taken.contains(i)
+                        && l.block.kind == BlockKind::Tool(ToolState::Running)
+                        && names_its_call(&rows)
+                        && finished.starts_with(&rows)
+                })
+                .max_by_key(|(i, l)| {
+                    (
+                        matching::row_identity(&l.block).len(),
+                        std::cmp::Reverse(*i),
+                    )
+                })
+                .map(|(i, _)| i);
+            if let Some(i) = at {
+                taken.push(i);
+                self.window[i].block = block.clone();
+                self.window[i].key = Key::of(block);
+            }
+        }
     }
 
     /// The recording ended on a skipped page: its blocks equal to no known block are
@@ -827,6 +1139,7 @@ impl Ledger {
                     body: Body::Gap(gap),
                     frames: u32::MAX,
                     versions: 1,
+                    id: None,
                 });
             }
         }
@@ -836,32 +1149,66 @@ impl Ledger {
 /// What became of a replaced block: chrome by a named rule, held by a kept block that is
 /// collapsed or not (the block is the text or a later version that starts with it), or nothing
 /// of the kind.
-fn fate_of(text: &str, time: u64, chrome: ChromeRule, key: CallKey, kept: &[Kept]) -> String {
+/// The fate of a replaced block and the kept block that holds it. `taken` are kept blocks that
+/// already hold an equal copy of it (the label counts more calls), they hold no second one.
+fn fate_of(
+    text: &str,
+    time: u64,
+    (chrome, key): (ChromeRule, CallKey),
+    kept: &[Kept],
+    taken: &HashSet<usize>,
+) -> (String, Option<usize>) {
     if let Some(rule) = chrome(text) {
-        return format!("chrome:{rule}");
+        return (format!("chrome:{rule}"), None);
     }
     let rows = collapse(text);
     // A running call replaced by its finished form starts with the same call row.
     let head = first_row(text);
     let keys = key(text);
-    let found = kept
-        .iter()
-        .find(|(held, _, _, _)| held.starts_with(&rows))
+    // The rows under the head of a progress row (`⎿ $ command`) are text of that call. A kept
+    // tool block supersedes the row only when it holds the call key as a whole word and every row
+    // under the head: a group row `Ran 1 shell command`, a later answer or a key inside a longer
+    // word does not hold them, the rows would be lost.
+    let detail: Vec<String> = text
+        .lines()
+        .skip(1)
+        // The rows begin with a result corner and a prompt sign, whatever the agent draws: only the
+        // text from its first letter or digit on is compared.
+        .map(|r| collapse(r.trim_start_matches(|c: char| !c.is_alphanumeric())))
+        .filter(|r| !r.is_empty())
+        .collect();
+    let holds_call = |held: &str| {
+        keys.iter().any(|k| contains_whole(held, k))
+            && detail
+                .iter()
+                .all(|r| contains_whole(held, r.trim_end_matches('…').trim_end()))
+    };
+    let free = || kept.iter().enumerate().filter(|(i, _)| !taken.contains(i));
+    let found = free()
+        .find(|(_, (held, _, _, _, _))| held.starts_with(&rows))
         // The finished form comes after the progress row.
         .or_else(|| {
-            kept.iter().find(|(held, _, _, at)| {
-                *at >= time && keys.iter().any(|k| held.contains(k.as_str()))
-            })
+            free().find(|(_, (held, _, _, at, tool))| *tool && *at >= time && holds_call(held))
         })
-        .or_else(|| {
-            kept.iter()
-                .find(|(_, _, row, _)| head.ends_with(')') && *row == head)
-        });
+        .or_else(|| free().find(|(_, (_, _, row, _, _))| head.ends_with(')') && *row == head));
     match found {
-        Some((_, true, _, _)) => "collapsed-detail".to_string(),
-        Some((_, false, _, _)) => "superseded".to_string(),
-        None => "uncategorised".to_string(),
+        Some((i, (_, true, _, _, _))) => ("collapsed-detail".to_string(), Some(i)),
+        Some((i, (_, false, _, _, _))) => ("superseded".to_string(), Some(i)),
+        None => ("uncategorised".to_string(), None),
     }
+}
+
+/// `needle` stands in `text` as a whole: not inside a longer word.
+fn contains_whole(text: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(needle).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + needle.len()..].chars().next();
+        !before.is_some_and(word) && !after.is_some_and(word)
+    })
 }
 
 fn first_row(text: &str) -> String {
@@ -886,6 +1233,7 @@ fn push_block_entries(out: &mut Vec<Entry>, item: &Item, block: &Block) {
     let role = match block.kind {
         BlockKind::User => TurnRole::User,
         BlockKind::Assistant => TurnRole::Assistant,
+        BlockKind::Thinking => TurnRole::Thinking,
         BlockKind::Tool(_) => TurnRole::Tool,
         BlockKind::Unknown => return out.push(Entry::unclassified(seq, item.time_ms, &block.text)),
         // A cut block is settled before the entries are made, see `cut_entry`.
@@ -905,4 +1253,13 @@ fn push_block_entries(out: &mut Vec<Entry>, item: &Item, block: &Block) {
     if block.collapsed {
         out.push(Entry::gap(seq + 1, item.time_ms, PlainGap::Collapsed));
     }
+}
+
+/// The rows say which call this is: a command row under the label, or a first row that is the
+/// call itself (`Read(a)`). A label alone (`Running checks`) fits every call with that label.
+fn names_its_call(rows: &[String]) -> bool {
+    rows.len() >= 2
+        || rows
+            .first()
+            .is_some_and(|row| row.ends_with(')') && row.contains('('))
 }

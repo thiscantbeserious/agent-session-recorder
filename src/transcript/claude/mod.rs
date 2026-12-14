@@ -16,7 +16,7 @@ mod transcript;
 
 pub use crate::transcript::CheckReport;
 pub use account::check_accounting;
-pub use check::check_against;
+pub use check::{check_against, check_against_full};
 pub use markers::CHROME_RULES;
 pub use parse::{above_footer, parse_accounted, parse_page_accounted};
 
@@ -30,9 +30,6 @@ const NEWEST_TESTED: &str = "2.1.322";
 const IDLE_TEXT_ROWS: usize = 8;
 
 pub struct Claude;
-
-/// Drawn over the conversation rows when the user has scrolled up.
-const OVERLAY: &str = "Jump to bottom";
 
 impl Agent for Claude {
     fn name(&self) -> &'static str {
@@ -49,8 +46,10 @@ impl Agent for Claude {
         transcript: &str,
         start_ms: i64,
         end_ms: i64,
+        widths: &[usize],
+        screen: &str,
     ) -> Result<crate::transcript::CheckReport, String> {
-        check_against(entries, transcript, start_ms, end_ms)
+        check_against_full(entries, transcript, start_ms, end_ms, widths, screen)
     }
 
     fn parse(&self, rows: &[Row]) -> Result<Parsed, String> {
@@ -58,15 +57,16 @@ impl Agent for Claude {
     }
 
     fn parse_page(&self, rows: &[Row]) -> Result<Page, String> {
-        if rows
-            .iter()
-            .any(|r| r.text.contains(OVERLAY) || rows::has_new_messages_pill(&r.text))
-        {
-            return Ok(Page::Overlay);
-        }
         let Some(above) = above_footer(rows) else {
             return Ok(Page::NoFooter);
         };
+        // The pill lies over the last row of the conversation, or the one above when a hint row
+        // (`2% until auto-compact`, `copied 28 chars to clipboard`) stands under it (ADR 6.3).
+        // Words of an answer that say the same higher up are no pill.
+        let mut last = above.iter().rev().filter(|r| !r.text.is_empty());
+        if last.by_ref().take(2).any(rows::has_new_messages_pill) {
+            return Ok(Page::Overlay);
+        }
         let parsed = parse_page_accounted(rows)?.ok_or("footer found twice differently")?;
         Ok(Page::Blocks {
             parsed,
@@ -107,6 +107,10 @@ impl Agent for Claude {
         keys
     }
 
+    fn call_count(&self, head: &str) -> Option<u32> {
+        rows::shell_count(head)
+    }
+
     fn chrome_rule(&self, text: &str) -> Option<&'static str> {
         let rows: Vec<Row> = text
             .lines()
@@ -126,6 +130,23 @@ impl Agent for Claude {
         above_footer(rows).unwrap_or(rows)
     }
 
+    /// The pill alone on its row goes. A row it lies over keeps its visible text: dropping it
+    /// could drop a prompt that only quotes the words.
+    fn overlay_rows(&self, rows: &[Row]) -> Vec<Row> {
+        rows.iter()
+            .filter(|r| !rows::is_pill_only(r))
+            .cloned()
+            .collect()
+    }
+
+    fn hidden_row(&self, row: &Row) -> bool {
+        rows::is_pill_only(row) || rows::is_clipboard_toast(row) || markers::is_sticky_prompt(row)
+    }
+
+    fn drawn_over(&self, row: &Row) -> Option<(String, String)> {
+        rows::around_pill(row)
+    }
+
     fn frame_complete(&self, data: &str, next: Option<&NextEvent>, height: usize) -> bool {
         frame::frame_complete(data, next, height)
     }
@@ -141,6 +162,17 @@ impl Agent for Claude {
 
     fn is_resuming(&self, rows: &[Row]) -> bool {
         rows.iter().any(|r| rows::is_resuming_spinner(&r.text))
+    }
+
+    fn input_empty(&self, rows: &[Row]) -> bool {
+        parse::above_footer(rows).is_some_and(|above| {
+            let box_empty = rows[above.len()..].iter().any(|r| {
+                r.text
+                    .trim_matches(|c: char| c.is_whitespace() || c == '\u{a0}')
+                    == "❯"
+            });
+            box_empty && !rows.iter().any(|r| rows::is_spinner(&r.text))
+        })
     }
 
     fn input_idle(&self, rows: &[Row]) -> bool {
@@ -184,6 +216,16 @@ impl Agent for Claude {
 
     fn version(&self, rows: &[Row]) -> Option<String> {
         rows.iter().find_map(|r| rows::banner_version(&r.text))
+    }
+
+    fn grey_prompts_are_queued(&self, version: &str) -> bool {
+        // Measured on the 35 archive recordings, 2026-12-09: zero idle-submitted prompts with
+        // grey text in 2.1.309 (456) and 2.1.322 (651, one typed during a compaction).
+        matches!(version, "2.1.309" | "2.1.322")
+    }
+
+    fn shows_submitted_prompt(&self, rows: &[Row]) -> bool {
+        rows.iter().any(rows::is_submitted_white)
     }
 
     fn newest_tested(&self) -> &'static str {

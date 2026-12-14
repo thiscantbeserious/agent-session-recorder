@@ -15,19 +15,22 @@ pub(super) struct Key {
 
 impl Key {
     pub fn of(block: &Block) -> Self {
+        let norm = collapse(&block.text);
+        // A text of one row is its own first row.
+        let first = if block.text.contains('\n') {
+            block.text.lines().next().map(collapse)
+        } else {
+            Some(norm.clone())
+        };
         Self {
             calls: Vec::new(),
-            norm: collapse(&block.text),
-            head: block
-                .text
-                .lines()
-                .next()
-                .map(collapse)
+            head: first
                 .map(|head| match block.kind {
                     BlockKind::Tool(_) => without_counter(&head),
                     _ => head,
                 })
                 .unwrap_or_default(),
+            norm,
         }
     }
 }
@@ -73,9 +76,7 @@ impl<'a> Cand<'a> {
     }
 }
 
-pub(super) fn collapse(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+pub(super) use crate::transcript::collapse;
 
 /// Same kind and same collapsed text.
 pub(super) fn equal(old: (&Block, &Key), new: (&Block, &Key)) -> bool {
@@ -96,10 +97,19 @@ pub(super) fn same_block(old: (&Block, &Key), new: (&Block, &Key)) -> bool {
             } else {
                 (&new.1.norm, &old.1.norm)
             };
-            !short.is_empty() && long.starts_with(short.as_str())
+            !short.is_empty()
+                && (long.starts_with(short.as_str()) || cut_with_ellipsis(short, long))
         }
         _ => false,
     }
+}
+
+/// `cut` is the start of `whole` followed by the ellipsis Claude Code draws where it cuts a long
+/// prompt.
+pub(super) fn cut_with_ellipsis(cut: &str, whole: &str) -> bool {
+    cut.strip_suffix('\u{2026}')
+        .map(str::trim_end)
+        .is_some_and(|stem| !stem.is_empty() && whole.len() > stem.len() && whole.starts_with(stem))
 }
 
 /// Rows that occur exactly once in `old` and once in `new`.
@@ -140,6 +150,16 @@ pub(super) fn stitch(known: &str, cut: &str) -> Option<String> {
     Some(text)
 }
 
+/// Two blocks have the same `identity`, each with its key made by `Key::of`: the collapsed text
+/// is the identity of anything but a tool, so only tools are collapsed again.
+pub(super) fn same_identity(a: (&Block, &Key), b: (&Block, &Key)) -> bool {
+    let tool = |block: &Block| matches!(block.kind, BlockKind::Tool(_));
+    match (tool(a.0), tool(b.0)) {
+        (false, false) => a.1.norm == b.1.norm,
+        _ => identity(a.0) == identity(b.0),
+    }
+}
+
 /// The text of a block as a frame shows it, whitespace collapsed and a running counter in the
 /// first row of a tool left out: two frames with the same identity are the same version.
 pub(super) fn identity(block: &Block) -> String {
@@ -150,6 +170,72 @@ pub(super) fn identity(block: &Block) -> String {
         }
         _ => collapse(&block.text),
     }
+}
+
+/// The identity of one screen row, the same rule as `identity`: whitespace collapsed and a
+/// trailing running counter left out (decision 30), so a ticking row is one row in two frames.
+pub(crate) fn screen_row_identity(text: &str) -> String {
+    without_counter(&collapse(text))
+}
+
+/// The rows of a tool block, each collapsed, the counter of the first row left out: two frames of
+/// one call have the same rows.
+pub(super) fn row_identity(block: &Block) -> Vec<String> {
+    let mut rows: Vec<String> = block.text.lines().map(collapse).collect();
+    if let Some(first) = rows.first_mut() {
+        *first = without_counter(first);
+    }
+    while rows.last().is_some_and(String::is_empty) {
+        rows.pop();
+    }
+    rows
+}
+
+/// The base of a block after a page showed it with `new` where it had `old`: a strict prefix is
+/// the text un-growing, the block was that text and the rest was something else.
+pub(super) fn shrink_base(old: &Key, new: &Key, base: Option<String>) -> Option<String> {
+    if !new.norm.is_empty() && new.norm != old.norm && old.norm.starts_with(new.norm.as_str()) {
+        Some(new.norm.clone())
+    } else {
+        base
+    }
+}
+
+/// An assistant block that un-grew to `base` and is drawn longer again: the paragraphs after the
+/// base are cut off when a page drew a tool block with exactly that first row right after the
+/// base block (`labels`), a label that blinks, not part of the answer. A paragraph that only equals
+/// the head of a tool somewhere else stays. A tail
+/// that is no paragraph of its own is part of a sentence and stays.
+pub(super) fn cut_to_base(
+    block: &Block,
+    key: &Key,
+    base: &Option<String>,
+    labels: &std::collections::HashSet<(String, String)>,
+) -> (Block, Key) {
+    let Some(base) = base
+        .as_deref()
+        .filter(|_| block.kind == BlockKind::Assistant)
+    else {
+        return (block.clone(), key.clone());
+    };
+    if key.norm == base || !key.norm.starts_with(base) {
+        return (block.clone(), key.clone());
+    }
+    let paragraphs: Vec<&str> = block.text.split("\n\n").collect();
+    for k in 1..paragraphs.len() {
+        let head = paragraphs[..k].join("\n\n");
+        let tail = without_counter(&collapse(&paragraphs[k..].join(" ")));
+        // The cut needs the tail to be a row that a tool block showed as its own, with its dot.
+        if collapse(&head) == base && labels.contains(&(base.to_string(), tail)) {
+            let cut = Block {
+                text: head,
+                ..block.clone()
+            };
+            let cut_key = Key::of(&cut);
+            return (cut, cut_key);
+        }
+    }
+    (block.clone(), key.clone())
 }
 
 /// The rows under the label of a running tool, the command the label stands for.

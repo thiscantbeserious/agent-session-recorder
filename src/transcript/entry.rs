@@ -10,6 +10,8 @@ pub enum Role {
     User,
     Assistant,
     Tool,
+    /// Thinking text Claude Code drew on screen (ADR 5.2, decision 28).
+    Thinking,
     Gap,
 }
 
@@ -30,6 +32,7 @@ pub enum TurnRole {
     User,
     Assistant,
     Tool,
+    Thinking,
 }
 
 impl From<TurnRole> for Role {
@@ -38,6 +41,7 @@ impl From<TurnRole> for Role {
             TurnRole::User => Role::User,
             TurnRole::Assistant => Role::Assistant,
             TurnRole::Tool => Role::Tool,
+            TurnRole::Thinking => Role::Thinking,
         }
     }
 }
@@ -83,6 +87,12 @@ pub struct Entry {
     /// drawn in the queue box before it was sent. Same use as `running`, never written.
     #[serde(skip)]
     queue_preview: bool,
+    /// A queue preview known by its position alone, no hint row and no grey text. Never written.
+    #[serde(skip)]
+    position_only: bool,
+    /// An unclassified gap that is the running version of a tool row. Same use, never written.
+    #[serde(skip)]
+    running_version: bool,
 }
 
 fn as_seconds<S: Serializer>(ms: &u64, s: S) -> Result<S::Ok, S::Error> {
@@ -100,6 +110,8 @@ impl Entry {
             redrawn: false,
             running: false,
             queue_preview: false,
+            position_only: false,
+            running_version: false,
         }
     }
 
@@ -160,8 +172,28 @@ impl Entry {
         self
     }
 
+    pub fn position_only(mut self) -> Self {
+        self.position_only = true;
+        self
+    }
+
+    pub fn is_position_only(&self) -> bool {
+        self.position_only
+    }
+
     pub fn is_queue_preview(&self) -> bool {
         self.queue_preview
+    }
+
+    /// Mark an unclassified gap as the running version of a tool row: the ledger kept the row
+    /// while it was drawn as running and a finished form replaced it (ADR 8, decision 52).
+    pub fn running_version(mut self) -> Self {
+        self.running_version = true;
+        self
+    }
+
+    pub fn is_running_version(&self) -> bool {
+        self.running_version
     }
 
     /// Mark a tool turn as still running.

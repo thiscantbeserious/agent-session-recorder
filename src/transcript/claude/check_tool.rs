@@ -1,6 +1,7 @@
 //! How a tool turn on screen pairs with the `tool_use` entries of a transcript (ADR 8).
 
 use super::check_command::{compare, Verdict};
+use super::rows::group_finished as finished_form;
 use super::transcript::{collapse, Item};
 
 /// What a tool turn's first row says.
@@ -346,7 +347,8 @@ pub(super) fn notices(items: &[Item], text: &str) -> Vec<usize> {
         Some((head, tail)) if tail.starts_with(|c: char| c.is_ascii_digit()) => head,
         _ => &row,
     };
-    // A teammate's result is drawn cut to the width, so the row is the start of the summary.
+    // A teammate's result or a monitor event is drawn cut to the width, so the row is the start of
+    // the summary.
     let marks = |t: &str| t.replace(['`', '*'], "");
     let cut = marks(head.trim_end_matches('…'));
     let squash = |t: &str| t.split_whitespace().collect::<String>();
@@ -363,6 +365,10 @@ pub(super) fn notices(items: &[Item], text: &str) -> Vec<usize> {
         summary == head
             || (summary.starts_with("Teammate @")
                 && marks(summary).starts_with(&cut)
+                && cut.len() > 30)
+            || (summary.starts_with("Monitor event: ")
+                && head.ends_with('…')
+                && summary.starts_with(&cut)
                 && cut.len() > 30)
     };
     // The line under the row is part of the notification the row paired with, no other one.
@@ -398,6 +404,33 @@ fn display_name(server: &str) -> String {
             format!("{base} ({n})")
         }
         _ => name.to_string(),
+    }
+}
+
+/// Every server a group row names has an MCP call in the transcript. A word after `Calling` is a
+/// server only when the transcript says so, `Calling tests…` is a label otherwise.
+fn servers_known(items: &[Item], servers: &[String]) -> bool {
+    servers.iter().all(|shown| {
+        items.iter().any(|item| {
+            matches!(item, Item::ToolUse { name, .. }
+                if mcp_server(name).is_some_and(|s| server_matches(shown, s)))
+        })
+    })
+}
+
+/// The finished form of a running group row, or `None` when the row names a server the transcript
+/// has no call of (it is a label then).
+fn group_label(items: &[Item], line: &str) -> Option<String> {
+    let done = finished_form(line)?;
+    let named = parse_group(&done).is_none_or(|g| servers_known(items, &g.servers));
+    named.then_some(done)
+}
+
+/// `parse_row` with the transcript: a group row that names a server with no MCP call is no row.
+pub(super) fn parse_row_in(items: &[Item], text: &str) -> Option<ToolRow> {
+    match parse_row(text)? {
+        ToolRow::Group(g) if !servers_known(items, &g.servers) => None,
+        row => Some(row),
     }
 }
 
@@ -490,7 +523,8 @@ pub(super) fn runs(items: &[Item]) -> Vec<Vec<usize>> {
                 }
                 runs.last_mut().expect("opened").push(i);
             }
-            Item::Result { .. } | Item::Notice { .. } => {}
+            // Thinking is no text between calls, the runs stay as they were before it was read.
+            Item::Result { .. } | Item::Notice { .. } | Item::Thinking { .. } => {}
             _ => open = false,
         }
     }
@@ -548,9 +582,9 @@ fn by_command(items: &[Item], under: &str, window: &std::ops::Range<usize>) -> (
 }
 
 /// The command under a labelled row, when it shows one.
-fn command_under(text: &str) -> Option<&str> {
+fn command_under<'a>(items: &[Item], text: &'a str) -> Option<&'a str> {
     let (first, rest) = text.split_once('\n')?;
-    if finished_form(&collapse(first)).is_some() {
+    if group_label(items, &collapse(first)).is_some() {
         return None;
     }
     let under = rest.trim_start().strip_prefix('⎿')?;
@@ -561,7 +595,7 @@ fn command_under(text: &str) -> Option<&str> {
 /// A labelled row whose command is cut to less than the program and one word, and fits some call:
 /// the report counts it as unverified, it is neither matched nor wrong.
 pub(super) fn unverified(items: &[Item], text: &str, window: &std::ops::Range<usize>) -> bool {
-    command_under(text).is_some_and(|under| {
+    command_under(items, text).is_some_and(|under| {
         let (found, short) = by_command(items, under, window);
         found.is_empty() && short
     })
@@ -574,7 +608,7 @@ pub(super) fn described(items: &[Item], text: &str) -> Vec<usize> {
     let mut lines = text.lines();
     let first = collapse(lines.next().unwrap_or_default());
     // A group row in the present tense is paired by its count, not by a label.
-    if finished_form(&first).is_some() {
+    if group_label(items, &first).is_some() {
         return Vec::new();
     }
     let label = match first.rsplit_once(" · ") {
@@ -582,7 +616,7 @@ pub(super) fn described(items: &[Item], text: &str) -> Vec<usize> {
         _ => &first,
     };
     let rest = collapse(&lines.collect::<Vec<_>>().join("\n"));
-    if let Some(under) = command_under(text) {
+    if let Some(under) = command_under(items, text) {
         let (found, _) = by_command(items, under, &(0..0));
         if !found.is_empty() {
             return found;
@@ -805,33 +839,6 @@ fn answered(items: &[Item], call: usize, shown: &[String]) -> bool {
     result.is_some_and(|text| shown.iter().all(|a| text.contains(&format!("=\"{a}"))))
 }
 
-/// A running group row is the finished one in the present tense and with a trailing `…`:
-/// `Calling bifrost, running 1 shell command…` for `Called bifrost, ran 1 shell command`,
-/// `Running 2 shell commands…` for `Ran 2 shell commands`. `None` for any other row.
-fn finished_form(line: &str) -> Option<String> {
-    let body = line.strip_suffix('…')?;
-    if let Some(rest) = body.strip_prefix("Calling ") {
-        return Some(format!("Called {}", rest.replace(", running ", ", ran ")));
-    }
-    const PRESENT: [(&str, &str); 4] = [
-        ("unning ", "an "),
-        ("eading ", "ead "),
-        ("earching for ", "earched for "),
-        ("isting ", "isted "),
-    ];
-    let clause = |c: &str| {
-        let (head, tail) = c.split_at(c.chars().next()?.len_utf8());
-        PRESENT.iter().find_map(|(from, to)| {
-            tail.strip_prefix(from)
-                .map(|rest| format!("{head}{to}{rest}"))
-        })
-    };
-    body.split(", ")
-        .map(clause)
-        .collect::<Option<Vec<_>>>()
-        .map(|c| c.join(", "))
-}
-
 /// The call a running group row shows under its first row (`⎿  $ cmd`, or the arguments of an MCP
 /// call under `Calling`) must be one of the calls of the window. A row with nothing under it fits
 /// any window, and so does every other group row: finished ones carry notes of the tool results
@@ -840,7 +847,7 @@ pub(super) fn under_fits(items: &[Item], window: &[usize], text: &str) -> bool {
     let first = collapse(text.lines().next().unwrap_or_default());
     let Some((_, under)) = text
         .split_once("\n⎿")
-        .filter(|_| finished_form(&first).is_some())
+        .filter(|_| group_label(items, &first).is_some())
     else {
         return true;
     };
@@ -887,7 +894,7 @@ const LABEL_MAX_CHARS: usize = 220;
 /// A single row of free text that no other rule reads: the label of a running tool (decision 51).
 /// Measured shape of 260 labels: one row, starts with a capital letter, at most 213 characters,
 /// no `…` at the end, with or without a running counter ` · 6s` or ` · 1m 4s`, no brackets.
-pub(super) fn label_only(text: &str) -> bool {
+pub(super) fn label_only(items: &[Item], text: &str) -> bool {
     let text = text.trim();
     let label = match text.rsplit_once(" · ") {
         Some((head, tail)) if is_duration_counter(tail) => head,
@@ -898,7 +905,7 @@ pub(super) fn label_only(text: &str) -> bool {
         && !label.ends_with('…')
         && !label.contains(['\n', '(', ')'])
         && !label.contains(" · ")
-        && parse_row(text).is_none()
+        && parse_row_in(items, text).is_none()
 }
 
 fn is_duration_counter(tail: &str) -> bool {

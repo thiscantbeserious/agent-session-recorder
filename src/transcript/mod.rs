@@ -12,7 +12,7 @@ mod report;
 pub use block::{Block, BlockKind, Parsed, Repeat, Row, RowAccount, ToolState};
 pub use check_report::CheckReport;
 pub use entry::{ms_from_secs, write_jsonl, Entry, GapReason, PlainGap, Role, TurnRole};
-pub use ledger::{CallKey, ChromeRule, Counts, Finished, Ledger, Unshown};
+pub use ledger::{CallCount, CallKey, ChromeRule, Counts, Finished, Ledger, Unshown};
 
 pub use agent::{Agent, NextEvent, Page};
 pub use report::Report;
@@ -37,7 +37,15 @@ impl Converted {
         let (start, end) = self
             .wall_clock
             .ok_or("the recording header has no timestamp, --check needs it")?;
-        let mut report = self.agent.check(&self.entries, transcript, start, end)?;
+        let screen = self.report.screen_texts.join("\n");
+        let mut report = self.agent.check(
+            &self.entries,
+            transcript,
+            start,
+            end,
+            &self.report.widths,
+            &screen,
+        )?;
         report.erased_unsettled = self.report.erased_unsettled;
         report.overwritten_vanished = self.report.overwritten_vanished;
         Ok(report)
@@ -110,4 +118,29 @@ pub fn convert_report(path: &Path) -> Result<Converted> {
 
 pub fn convert(path: &Path) -> Result<Vec<Entry>> {
     convert_report(path).map(|c| c.entries)
+}
+
+/// The words of a text joined by one space: `split_whitespace` and `join(" ")` in one pass, with
+/// a byte loop for ASCII text (the same whitespace set as `char::is_whitespace` there).
+pub(crate) fn collapse(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    if text.is_ascii() {
+        for word in text
+            .split([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+            .filter(|w| !w.is_empty())
+        {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+        return out;
+    }
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }

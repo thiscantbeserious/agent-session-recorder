@@ -32,6 +32,9 @@ pub struct Report {
     pub lossy: BTreeMap<&'static str, u64>,
     /// The same, only the distinct texts that show nowhere in the output (ADR 7.3).
     pub lossy_unshown: BTreeMap<&'static str, u64>,
+    /// Every distinct row text the cast drew, in every frame, for the check to tell what was on
+    /// screen.
+    pub screen_texts: Vec<String>,
     /// The distinct texts behind `lossy_unshown`, for the debug listing.
     pub unshown_texts: BTreeMap<&'static str, Vec<Unshown>>,
     /// Replaced window blocks by their fate, `uncategorised` ones came out as gaps (decision 40).
@@ -42,6 +45,8 @@ pub struct Report {
     pub overwritten_vanished: u64,
     /// Full-screen blocks that had three or more different texts, with the last one (ADR 6.4.1).
     pub versioned: Vec<(String, u32)>,
+    /// The terminal widths of the recording, the first and every resize, for `--check`.
+    pub widths: Vec<usize>,
     /// The agent version of the first startup banner on screen.
     pub version: Option<String>,
 }

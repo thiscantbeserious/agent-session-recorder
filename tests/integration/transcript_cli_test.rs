@@ -37,6 +37,21 @@ fn agr(home: &Path, args: &[&str]) -> Run {
     Run { out }
 }
 
+/// Like `agr`, with `AGR_CHECK_COVERAGE` set.
+fn agr_coverage(home: &Path, args: &[&str], coverage: &Path) -> Run {
+    let out = Command::new(env!("CARGO_BIN_EXE_agr"))
+        .arg("transcript")
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("AGR_CHECK_COVERAGE", coverage)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    Run { out }
+}
+
 fn inline_cast() -> Cast {
     let mut cast = Cast::new(40, 8);
     cast.out(1.0, user("list the files"));
@@ -275,6 +290,32 @@ fn check_prints_the_report_and_exits_0_when_every_turn_matches() {
         run.stderr()
     );
     assert!(run.stdout().contains("\"role\":\"user\""));
+}
+
+#[test]
+fn check_finds_a_word_the_terminal_broke_at_the_width() {
+    // The recording is 40 columns wide, the first row of the answer fills it to the last column
+    // and the address goes on in the row below.
+    let dir = TempDir::new().unwrap();
+    let text = "See https://example.org/path/abcdefghijklmnopqrstuvwxyz ok";
+    let drawn = "See https://example.org/path/abcdefghi\r\n  jklmnopqrstuvwxyz ok";
+    let mut cast = Cast::new(40, 8);
+    cast.out(1.0, user("list the files"));
+    cast.out(1.0, tool_collapsed("Read(a)", "Read 3 files"));
+    cast.out(1.0, answer(drawn));
+    cast.out(1.0, footer(40));
+    let file = cast.write(dir.path(), "wrap.cast");
+    let transcript = transcript_for(dir.path(), text);
+    let run = agr(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--check",
+            transcript.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code(), 0, "{}", run.stderr());
+    assert!(run.stderr().contains("answers 1/1"), "{}", run.stderr());
 }
 
 #[test]
@@ -560,4 +601,145 @@ fn refuses_debug_unshown_that_is_a_hard_link_to_the_output() {
         format!("refusing to write the debug listing over the output {link_path}\n")
     );
     assert_eq!(sha(&out), before);
+}
+
+#[test]
+fn coverage_is_written_and_leaves_the_turns_and_the_report_identical() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let transcript = transcript_for(dir.path(), "Three files.");
+    let args = [
+        file.to_str().unwrap(),
+        "--check",
+        transcript.to_str().unwrap(),
+    ];
+    let plain = agr(dir.path(), &args);
+    let side = dir.path().join("coverage.jsonl");
+    let with = agr_coverage(dir.path(), &args, &side);
+    assert_eq!(with.code(), 0, "{}", with.stderr());
+    assert_eq!(plain.stdout(), with.stdout());
+    assert_eq!(plain.stderr(), with.stderr());
+    let text = std::fs::read_to_string(&side).unwrap();
+    assert!(text.lines().count() >= 2, "{text}");
+    text.lines()
+        .for_each(|l| assert!(l.starts_with('{') && l.contains("\"how\""), "{l}"));
+}
+
+#[test]
+fn coverage_refuses_to_overwrite_the_recording_the_output_or_the_transcript() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let transcript = transcript_for(dir.path(), "Three files.");
+    let out = dir.path().join("turns.jsonl");
+    std::fs::write(&out, "keep me\n").unwrap();
+    let (rec_sha, out_sha, tr_sha) = (sha(&file), sha(&out), sha(&transcript));
+    let args = |extra: &[&str]| {
+        let mut v = vec![
+            file.to_str().unwrap(),
+            "--check",
+            transcript.to_str().unwrap(),
+        ];
+        v.extend_from_slice(extra);
+        v.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+    };
+    let run = |target: &Path, extra: &[&str]| {
+        let owned = args(extra);
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        agr_coverage(dir.path(), &refs, target)
+    };
+    let over_recording = run(&file, &[]);
+    assert_eq!(over_recording.code(), 1);
+    assert_eq!(
+        over_recording.stderr(),
+        format!(
+            "refusing to write the coverage over the recording {}\n",
+            file.display()
+        )
+    );
+    let over_output = run(&out, &["--output", out.to_str().unwrap()]);
+    assert_eq!(over_output.code(), 1);
+    assert_eq!(
+        over_output.stderr(),
+        format!(
+            "refusing to write the coverage over the output {}\n",
+            out.display()
+        )
+    );
+    let over_transcript = run(&transcript, &[]);
+    assert_eq!(over_transcript.code(), 1);
+    assert_eq!(
+        over_transcript.stderr(),
+        format!(
+            "refusing to write the coverage over the transcript {}\n",
+            transcript.display()
+        )
+    );
+    assert_eq!(
+        (sha(&file), sha(&out), sha(&transcript)),
+        (rec_sha, out_sha, tr_sha)
+    );
+}
+
+#[test]
+fn coverage_refuses_the_file_debug_unshown_writes() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let transcript = transcript_for(dir.path(), "Three files.");
+    let side = dir.path().join("side.jsonl");
+    let run = agr_coverage(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--check",
+            transcript.to_str().unwrap(),
+            "--debug-unshown",
+            side.to_str().unwrap(),
+        ],
+        &side,
+    );
+    assert_eq!(run.code(), 1);
+    assert_eq!(
+        run.stderr(),
+        format!(
+            "refusing to write the coverage over the debug listing {}\n",
+            side.display()
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn coverage_refuses_a_symlink_and_a_hard_link_to_a_file_it_must_not_touch() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let transcript = transcript_for(dir.path(), "Three files.");
+    let before = (sha(&file), sha(&transcript));
+    let args = [
+        file.to_str().unwrap(),
+        "--check",
+        transcript.to_str().unwrap(),
+    ];
+    let link = dir.path().join("link.jsonl");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let through = agr_coverage(dir.path(), &args, &link);
+    assert_eq!(through.code(), 1);
+    assert!(
+        through
+            .stderr()
+            .starts_with("refusing to write the coverage"),
+        "{}",
+        through.stderr()
+    );
+    let hard = dir.path().join("hard.jsonl");
+    std::fs::hard_link(&transcript, &hard).unwrap();
+    let over_hard = agr_coverage(dir.path(), &args, &hard);
+    assert_eq!(over_hard.code(), 1);
+    assert!(
+        over_hard
+            .stderr()
+            .starts_with("refusing to write the coverage"),
+        "{}",
+        over_hard.stderr()
+    );
+    assert_eq!((sha(&file), sha(&transcript)), before);
 }

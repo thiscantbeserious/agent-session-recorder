@@ -18,8 +18,8 @@ const GREY: &str = "\x1b[38;2;153;153;153m";
 /// The marker of a running tool blinks, the frames in between draw the row without it.
 fn running_row(marker: bool) -> String {
     match marker {
-        true => format!("{GREY}⏺{RESET} Calling bifrost…"),
-        false => "  Calling bifrost…".to_string(),
+        true => format!("{GREY}⏺{RESET} Calling toolhub…"),
+        false => "  Calling toolhub…".to_string(),
     }
 }
 
@@ -53,7 +53,7 @@ fn a_running_tool_whose_marker_blinks_off_is_one_tool_turn_and_never_joins_the_a
         .collect();
     let tools = texts
         .iter()
-        .filter(|t| *t == "Tool:Calling bifrost…")
+        .filter(|t| *t == "Tool:Calling toolhub…")
         .count();
     assert_eq!(tools, 1, "{texts:?}");
     assert!(
@@ -74,7 +74,7 @@ fn a_paragraph_that_only_looks_like_a_blinked_row_stays_an_answer() {
             String::new(),
             row(&answer("Hi there.")),
             String::new(),
-            "  Calling bifrost…".to_string(),
+            "  Calling toolhub…".to_string(),
         ],
     );
     c.out(0.5, page.clone());
@@ -86,7 +86,7 @@ fn a_paragraph_that_only_looks_like_a_blinked_row_stays_an_answer() {
         .map(|e| (e.role(), e.text().unwrap_or("").replace('\n', "|")))
         .collect();
     assert!(
-        kinds.contains(&(Role::Assistant, "Hi there.||Calling bifrost…".to_string())),
+        kinds.contains(&(Role::Assistant, "Hi there.||Calling toolhub…".to_string())),
         "{kinds:?}"
     );
     assert!(kinds.iter().all(|(r, _)| *r != Role::Tool), "{kinds:?}");

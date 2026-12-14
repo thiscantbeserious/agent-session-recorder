@@ -170,3 +170,72 @@ fn a_full_width_rule_row_alone_is_chrome_not_a_gap() {
         "a short run of dashes is text"
     );
 }
+
+#[test]
+fn the_new_task_hint_above_the_input_box_is_chrome() {
+    let grey = Color::Rgb(153, 153, 153);
+    for hint in [
+        "new task? /clear to save 381.7k tokens",
+        "new task? /clear to save 432k tokens",
+    ] {
+        let row = dot(&format!("{}{hint}", " ".repeat(40)), grey);
+        let blocks = parse(&[white("⏺ The answer."), plain("  more of it."), row]);
+        assert_eq!(
+            kinds(&blocks),
+            vec![(BlockKind::Assistant, "The answer.\nmore of it.")],
+            "{hint}"
+        );
+    }
+}
+
+#[test]
+fn a_row_that_only_looks_like_the_new_task_hint_stays_text() {
+    let grey = Color::Rgb(153, 153, 153);
+    let blocks = parse(&[
+        white("⏺ The answer."),
+        dot("  new task? /clear to save my notes", grey),
+        dot("  new task? /clear to save 3 tokens now", grey),
+        plain("  new task? /clear to save 381.7k tokens"),
+    ]);
+    assert_eq!(
+        kinds(&blocks),
+        vec![(
+            BlockKind::Assistant,
+            "The answer.\nnew task? /clear to save my notes\nnew task? /clear to save 3 tokens now\nnew task? /clear to save 381.7k tokens"
+        )]
+    );
+}
+
+#[test]
+fn a_row_that_is_only_the_pill_is_chrome_and_a_row_that_holds_it_is_not() {
+    let pill = "1 new message (click) ↓";
+    let only = Row {
+        shaded: pill.to_string(),
+        ..plain(&format!("{}{pill}", " ".repeat(40)))
+    };
+    let blocks = parse(&[white("⏺ The answer."), only]);
+    assert_eq!(kinds(&blocks), vec![(BlockKind::Assistant, "The answer.")]);
+    // The pill hides text of a row that still shows some, that row is a gap, not chrome.
+    let text = format!("  text before {pill} text after");
+    let over = Row {
+        shaded: pill.to_string(),
+        ..plain(&text)
+    };
+    let blocks = parse(&[white("⏺ The answer."), over]);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(
+        blocks[0].text,
+        format!("The answer.\ntext before {pill} text after")
+    );
+}
+
+#[test]
+fn the_jump_to_bottom_pill_alone_on_a_row_is_chrome() {
+    let pill = "Jump to bottom (click) ↓";
+    let only = Row {
+        shaded: pill.to_string(),
+        ..plain(&format!("{}{pill}", " ".repeat(60)))
+    };
+    let blocks = parse(&[white("⏺ The answer."), only]);
+    assert_eq!(kinds(&blocks), vec![(BlockKind::Assistant, "The answer.")]);
+}

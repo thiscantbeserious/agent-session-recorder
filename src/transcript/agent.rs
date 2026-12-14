@@ -28,13 +28,16 @@ pub trait Agent: Sync {
     fn program(&self) -> &'static str;
 
     /// Match the turns against the agent's own session transcript (`--check`, ADR 8). `start_ms`
-    /// and `end_ms` are the wall clock of the recording.
+    /// and `end_ms` are the wall clock of the recording, `widths` the terminal widths it had,
+    /// `screen` every distinct row it drew.
     fn check(
         &self,
         entries: &[super::Entry],
         transcript: &str,
         start_ms: i64,
         end_ms: i64,
+        widths: &[usize],
+        screen: &str,
     ) -> Result<super::CheckReport, String>;
 
     /// The text of a block is chrome by a named rule of the agent, `None` when no rule holds all
@@ -44,6 +47,10 @@ pub trait Agent: Sync {
     /// The text that names the call a progress row belongs to (`⎿ $ cmd` of a running shell
     /// call), so a kept block that holds it supersedes the row.
     fn call_key(&self, text: &str) -> Vec<String>;
+
+    /// How many calls the first row of a tool block says ran (`Running 2 shell commands…`), when
+    /// it counts them.
+    fn call_count(&self, head: &str) -> Option<u32>;
 
     /// Blocks of rows that hold no footer, like the rows that scrolled off the screen.
     fn parse(&self, rows: &[Row]) -> Result<Parsed, String>;
@@ -55,6 +62,19 @@ pub trait Agent: Sync {
 
     /// The rows of an inline screen at the end of the recording that count as conversation.
     fn end_rows<'a>(&self, rows: &'a [Row]) -> &'a [Row];
+
+    /// The rows of an overlay page without what the agent draws over the conversation alone on a
+    /// row (the pill).
+    fn overlay_rows(&self, rows: &[Row]) -> Vec<Row>;
+
+    /// The row is drawn over the scrolled conversation at a fixed place and says nothing about
+    /// what lies under it (the pill alone on a row, the prompt that stays on top of an answer).
+    fn hidden_row(&self, row: &Row) -> bool;
+
+    /// The agent drew something over part of the row (the pill inside a text row), its text is
+    /// not what the row said: the row's words before and after the drawing, `None` for a row as
+    /// drawn.
+    fn drawn_over(&self, row: &Row) -> Option<(String, String)>;
 
     /// The event completes a drawn frame, so the screen is a page.
     fn frame_complete(&self, data: &str, next: Option<&NextEvent>, height: usize) -> bool;
@@ -69,6 +89,10 @@ pub trait Agent: Sync {
     /// The input box waits for the user: footer found, input row empty, nothing is running and
     /// conversation is on screen.
     fn input_idle(&self, rows: &[Row]) -> bool;
+
+    /// The same without the conversation: a banner and an empty input box. A resumed session that
+    /// has no history ends up on such a screen.
+    fn input_empty(&self, rows: &[Row]) -> bool;
 
     /// The output may draw the loading of a resumed conversation. A cheap look at the bytes, so
     /// the screen is only read for it when it can be there.
@@ -88,6 +112,14 @@ pub trait Agent: Sync {
 
     /// The newest version this agent's rules were measured on.
     fn newest_tested(&self) -> &'static str;
+
+    /// The grey text of a prompt row means a queued message in this version, measured with no
+    /// counterexample (ADR 3.4, decision 55). An unmeasured version uses the other marks.
+    fn grey_prompts_are_queued(&self, version: &str) -> bool;
+
+    /// A prompt row among the rows is drawn the way a submitted prompt is, which proves that the
+    /// recording uses the palette the grey rule was measured on.
+    fn shows_submitted_prompt(&self, rows: &[Row]) -> bool;
 
     /// The recorded command resumes a session at start.
     fn resumes_at_start(&self, command: &str) -> bool;

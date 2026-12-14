@@ -409,3 +409,14 @@ fn a_group_row_right_under_the_prompt_is_a_tool_not_part_of_the_prompt() {
     let blocks = parse(&[user("❯ run it"), grey256("  and then more")]);
     assert_eq!(blocks[0].kind, BlockKind::User);
 }
+
+#[test]
+fn rows_are_equal_when_text_and_first_style_are_equal_whatever_their_last_cell() {
+    // The last cell style only tells a grey tail, it must not make two pages differ.
+    let a = Row::new("  same text", style(Color::Rgb(1, 2, 3), Color::Default));
+    let b = Row {
+        last: style(Color::Rgb(9, 9, 9), Color::Default),
+        ..a.clone()
+    };
+    assert_eq!(a, b);
+}

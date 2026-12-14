@@ -1,12 +1,12 @@
 //! `--check`: every emitted turn is matched against a Claude Code transcript (ADR 8).
 
-use super::check_missing::{missing, Event};
+use super::check_missing::{fate, missing, Fate, Screen, Span};
 use super::check_plan::plan;
 use super::check_tool::{
-    described, group_windows, kind_of, label_only, notices, parse_row, runs, single, special,
+    described, group_windows, kind_of, label_only, notices, parse_row_in, runs, single, special,
     under_fits, unverified, Kind, ToolRow,
 };
-use super::check_words::fits;
+use super::check_words::{fits, is_answer_run, is_run};
 use super::transcript::{collapse, read, Item};
 use crate::transcript::{CheckReport, Entry, GapReason, Role};
 use std::collections::{HashMap, HashSet};
@@ -38,8 +38,8 @@ fn wrap_equal(drawn: &str, transcript: &str) -> bool {
     rest.is_empty()
 }
 
-/// The text with every `[Image #N]` placeholder and all white space taken out.
-fn without_images(text: &str) -> String {
+/// The text without its `[Image #N]` placeholders, white space collapsed.
+fn strip_images(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(at) = rest.find("[Image #") {
@@ -53,7 +53,26 @@ fn without_images(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    out.split_whitespace().collect()
+    collapse(&out)
+}
+
+/// How many `[Image #N]` placeholders the text names.
+fn image_count(text: &str) -> usize {
+    text.matches("[Image #").count()
+}
+
+/// The gap holds the start of the user turn right after it, at a word boundary: a prompt that
+/// grew left its old text behind (decision 52 for prompts). Position decides, text alone does not.
+fn is_old_prompt_text(gap: &Entry, next: Option<&Entry>) -> bool {
+    let Some(next) = next.filter(|e| e.role() == Role::User && e.reason().is_none()) else {
+        return false;
+    };
+    let old = collapse(gap.text().unwrap_or_default());
+    let new = collapse(next.text().unwrap_or_default());
+    !old.is_empty()
+        && old.len() < new.len()
+        && new.starts_with(&old)
+        && new[old.len()..].starts_with(' ')
 }
 
 /// How the screen starts a message from another session.
@@ -98,7 +117,11 @@ struct Matcher<'a> {
     /// Calls a label-only row claimed.
     label_claimed: HashSet<usize>,
     /// The collapsed text of every unclassified gap that paired with a transcript item.
-    gap_texts: HashMap<usize, Vec<(String, bool)>>,
+    gap_texts: HashMap<usize, Vec<GapText>>,
+    /// Terminal widths of the recording, to find words the terminal broke.
+    widths: &'a [usize],
+    /// Every distinct row the recording drew.
+    screen: Screen,
     /// The calls rows other than group rows pair with, found before the group rows are placed.
     claimed: HashSet<usize>,
     /// Group rows whose age the pick could not tell from another window: the problem head, the
@@ -116,6 +139,7 @@ fn ts_of(item: &Item) -> i64 {
     match item {
         Item::Typed { ts, .. }
         | Item::Part { ts, .. }
+        | Item::Thinking { ts, .. }
         | Item::ToolUse { ts, .. }
         | Item::Notice { ts, .. }
         | Item::Result { ts, .. } => *ts,
@@ -136,18 +160,67 @@ impl<'a> Matcher<'a> {
             .strip_suffix('…')
             .filter(|c| c.starts_with(TEAMMATE_HEAD) && c.len() >= 40)
             .map(str::trim_end);
-        // The space around an image placeholder may differ on screen.
-        let images = |t: &str| without_images(&plain(t));
-        let imageless = images(&text);
-        let hit = |item: &Item| matches!(item, Item::Typed { text: t, shown, .. } if any || plain(t) == text || plain(shown) == text || cut.is_some_and(|c| plain(t).starts_with(c)) || (text.contains("[Image #") && images(t) == imageless) || wrap_equal(raw, &plain(t)));
+        // The rows after the ellipsis of a cut teammate message are text of the message.
+        let rest: String = raw
+            .lines()
+            .skip(1)
+            .flat_map(str::split_whitespace)
+            .collect::<String>()
+            .replace('`', "");
+        let placeholders = image_count(&text);
+        let imageless = strip_images(&text);
+        let hit = |item: &Item| match item {
+            Item::Typed {
+                text: t,
+                shown,
+                images,
+                ..
+            } => {
+                let t_plain = plain(t);
+                let squeezed: String = t_plain.split_whitespace().collect();
+                any || t_plain == text
+                    || plain(shown) == text
+                    || cut.is_some_and(|c| t_plain.starts_with(c) && squeezed.contains(&rest))
+                    // Each placeholder is an image block of the message, the rest is its text.
+                    || (placeholders > 0 && *images == placeholders && strip_images(&t_plain) == imageless)
+                    || wrap_equal(raw, &t_plain)
+            }
+            _ => false,
+        };
         (0..self.items.len())
             .filter(|&i| hit(&self.items[i]))
             .map(|at| Cand { at, used: vec![at] })
             .collect()
     }
 
+    /// The same text typed twice, once before the recording and once in it: a redrawn turn is the
+    /// old copy, a live turn the new one. Only when both exist, else the one there is.
+    fn by_age(&self, cands: Vec<Cand>, redrawn: bool) -> Vec<Cand> {
+        let is_old = |c: &Cand| ts_of(&self.items[c.at]) < self.start_ms;
+        if cands.iter().any(|c| is_old(c) == redrawn) {
+            cands.into_iter().filter(|c| is_old(c) == redrawn).collect()
+        } else {
+            cands
+        }
+    }
+
     fn answer_cands(&self, text: &str) -> Vec<Cand> {
-        let hit = |item: &Item| matches!(item, Item::Part { words: w, .. } if fits(text, w));
+        let hit =
+            |item: &Item| matches!(item, Item::Part { words: w, .. } if fits(text, w, self.widths));
+        let parts: Vec<Cand> = (0..self.items.len())
+            .filter(|&i| hit(&self.items[i]))
+            .map(|at| Cand { at, used: vec![at] })
+            .collect();
+        // Drawn thinking looks like an answer: no text part holds it, a thinking block may.
+        if parts.is_empty() {
+            self.thinking_cands(text, is_answer_run)
+        } else {
+            parts
+        }
+    }
+
+    fn thinking_cands(&self, text: &str, is_run: fn(&str, &[String]) -> bool) -> Vec<Cand> {
+        let hit = |item: &Item| matches!(item, Item::Thinking { words: w, .. } if is_run(text, w));
         (0..self.items.len())
             .filter(|&i| hit(&self.items[i]))
             .map(|at| Cand { at, used: vec![at] })
@@ -176,7 +249,7 @@ impl<'a> Matcher<'a> {
                 .map(|at| Cand { at, used: vec![at] })
                 .collect();
         }
-        match parse_row(text) {
+        match parse_row_in(self.items, text) {
             Some(ToolRow::Group(_)) if self.claiming => Vec::new(),
             // A call another row pairs with is drawn as that row, a group never holds it.
             Some(ToolRow::Group(group)) => self
@@ -198,9 +271,10 @@ impl<'a> Matcher<'a> {
     fn cands(&self, entry: &Entry) -> Vec<Cand> {
         let text = entry.text().unwrap_or_default();
         match entry.role() {
-            Role::User => self.user_cands(text),
+            Role::User => self.by_age(self.user_cands(text), entry.is_redrawn()),
             Role::Assistant => self.answer_cands(text),
             Role::Tool => self.tool_cands(text),
+            Role::Thinking => self.thinking_cands(text, is_run),
             Role::Gap => {
                 let mut all = self.user_cands(text);
                 all.extend(self.answer_cands(text));
@@ -208,6 +282,16 @@ impl<'a> Matcher<'a> {
                 all
             }
         }
+    }
+
+    /// A typed message lies between the last matched item and `at`: the block is of another prompt.
+    /// A prompt queued while the agent worked does not count, the turn absorbed it later.
+    fn crosses_prompt(&self, at: usize) -> bool {
+        self.items.get(self.cursor + 1..at).is_some_and(|between| {
+            between
+                .iter()
+                .any(|i| matches!(i, Item::Typed { queued: false, .. }))
+        })
     }
 
     /// The planned candidate. A turn outside the plan is a duplicate when every candidate is
@@ -353,7 +437,7 @@ impl<'a> Matcher<'a> {
             self.resume_pending = true;
             return;
         }
-        if cands.is_empty() && entry.is_running() && label_only(text) {
+        if cands.is_empty() && entry.is_running() && label_only(self.items, text) {
             return self.label_only_row(entry, next_at);
         }
         let mut picked = self.pick(&cands, planned);
@@ -363,7 +447,7 @@ impl<'a> Matcher<'a> {
         // than the planned one, which is chosen by first positions alone. The pick never looks at
         // the redrawn flag, the flag is what the check verifies afterwards.
         if let Pick::Match(at, used) = &picked {
-            if matches!(parse_row(text), Some(ToolRow::Group(_))) {
+            if matches!(parse_row_in(self.items, text), Some(ToolRow::Group(_))) {
                 let free_of = |c: &&Cand| !c.used.iter().any(|u| self.turn_paired.contains(u));
                 let free = cands
                     .iter()
@@ -415,13 +499,23 @@ impl<'a> Matcher<'a> {
                     self.report.wrong += 1;
                     self.problem("resume not followed by a redrawn turn", entry);
                 }
+                if entry.role() == Role::Assistant
+                    && matches!(self.items[at], Item::Thinking { .. })
+                {
+                    if self.crosses_prompt(at) {
+                        self.report.wrong += 1;
+                        self.problem("thinking block of another prompt span", entry);
+                        return;
+                    }
+                    self.report.answers_from_thinking += 1;
+                }
                 self.cursor = at;
                 self.last_used = used
                     .iter()
                     .min()
                     .zip(used.iter().max())
                     .map(|(a, b)| (*a, *b));
-                if matches!(parse_row(text), Some(ToolRow::Group(_))) {
+                if matches!(parse_row_in(self.items, text), Some(ToolRow::Group(_))) {
                     self.group_runs
                         .extend(self.runs.iter().position(|r| r.contains(&at)));
                 }
@@ -454,7 +548,7 @@ impl<'a> Matcher<'a> {
     /// assistant or tool turn (decision 52) or a queue preview equal to a user turn (decision 54)
     /// is counted on its own, any other is a duplicate.
     fn gaps_before(&mut self, entry: &Entry, used: &[usize]) {
-        let texts: Vec<(String, bool)> = used
+        let texts: Vec<GapText> = used
             .iter()
             .filter_map(|u| self.gap_texts.get(u))
             .flatten()
@@ -464,15 +558,19 @@ impl<'a> Matcher<'a> {
             return;
         }
         let turn = collapse(entry.text().unwrap_or_default());
-        let earlier = |(g, _): &(String, bool)| {
+        let earlier = |GapText { text: g, .. }: &GapText| {
             g.len() < turn.len() && turn.starts_with(g.as_str()) && turn[g.len()..].starts_with(' ')
         };
         match entry.role() {
             Role::Assistant | Role::Tool if texts.iter().all(earlier) => {
                 self.report.earlier_version_gaps += texts.len() as u64;
             }
+            // The converter marked the gap as a running version of a tool row, the call is the key.
+            Role::Tool if texts.iter().all(|t| earlier(t) || t.running) => {
+                self.report.earlier_version_gaps += texts.len() as u64;
+            }
             // Only a gap the converter marked as a queue preview, with the text of the turn.
-            Role::User if texts.iter().all(|(g, preview)| *preview && *g == turn) => {
+            Role::User if texts.iter().all(|t| t.preview && t.text == turn) => {
                 self.report.queued_preview_gaps += texts.len() as u64;
             }
             _ => {
@@ -482,10 +580,51 @@ impl<'a> Matcher<'a> {
         }
     }
 
+    /// A queue preview cut by the screen (`…`) is the start of the typed message.
+    fn preview_cands(&self, text: &str) -> Vec<Cand> {
+        let text = collapse(text).replace('`', "");
+        let Some(start) = text
+            .strip_suffix('…')
+            .map(str::trim_end)
+            .filter(|s| s.len() >= 10)
+        else {
+            return Vec::new();
+        };
+        (0..self.items.len())
+            .filter(|&i| matches!(&self.items[i], Item::Typed { text: t, .. } if t.replace('`', "").starts_with(start)))
+            .map(|at| Cand { at, used: vec![at] })
+            .collect()
+    }
+
+    /// Queue preview gaps whose transcript message no turn took: found.
+    fn previews_found(&mut self) {
+        let mut found = 0;
+        for (item, gaps) in &self.gap_texts {
+            if gaps.iter().any(|g| g.preview) && !self.turn_paired.contains(item) {
+                found += 1;
+            }
+        }
+        self.report.queued_preview_found = found;
+    }
+
     /// An unclassified gap only takes part in the duplicate check, never in the order.
     fn gap(&mut self, entry: &Entry) {
-        let cands = self.cands(entry);
-        let Some(c) = cands.iter().find(|c| c.at >= self.cursor).or(cands.first()) else {
+        let mut cands = self.cands(entry);
+        if entry.is_queue_preview() {
+            cands.extend(self.preview_cands(entry.text().unwrap_or_default()));
+        }
+        // A queue preview comes before the message that is delivered later: the next equal one
+        // that no turn took, not the one just matched.
+        let later = entry.is_queue_preview().then(|| {
+            cands.iter().find(|c| {
+                c.at > self.cursor && !c.used.iter().any(|u| self.turn_paired.contains(u))
+            })
+        });
+        let Some(c) = later
+            .flatten()
+            .or_else(|| cands.iter().find(|c| c.at >= self.cursor))
+            .or(cands.first())
+        else {
             return;
         };
         if c.used.iter().any(|u| self.turn_paired.contains(u)) {
@@ -494,10 +633,11 @@ impl<'a> Matcher<'a> {
         } else {
             self.gap_paired.extend(c.used.iter().copied());
             for u in &c.used {
-                self.gap_texts.entry(*u).or_default().push((
-                    collapse(entry.text().unwrap_or_default()),
-                    entry.is_queue_preview(),
-                ));
+                self.gap_texts.entry(*u).or_default().push(GapText {
+                    text: collapse(entry.text().unwrap_or_default()),
+                    preview: entry.is_queue_preview(),
+                    running: entry.is_running_version(),
+                });
             }
         }
     }
@@ -534,17 +674,77 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    fn missing(&mut self, events: &[Event]) {
-        let mut folded: HashSet<usize> = self
+    /// The calls of group runs, and the items some turn or unclassified gap holds.
+    fn folded_and_covered(&self) -> (HashSet<usize>, HashSet<usize>) {
+        let folded = self
             .group_runs
             .iter()
             .flat_map(|r| self.runs[*r].iter().copied())
             .collect();
-        // Messages stamped after the recording ended belong to a later or another session.
-        folded.extend((0..self.items.len()).filter(|&i| ts_of(&self.items[i]) > self.end_ms));
-        let lines = missing(self.items, events, &self.turn_paired, &folded);
-        self.report.missing += lines.len() as u64;
-        self.report.problems.extend(lines);
+        let covered = self
+            .turn_paired
+            .iter()
+            .chain(self.gap_paired.iter())
+            .copied()
+            .collect();
+        (folded, covered)
+    }
+
+    fn span(&self) -> Span<'_> {
+        Span {
+            start_ms: self.start_ms,
+            end_ms: self.end_ms,
+            screen: &self.screen,
+        }
+    }
+
+    fn missing(&mut self) {
+        let (folded, covered) = self.folded_and_covered();
+        let found = missing(self.items, &covered, &folded, &self.span(), &ts_of);
+        self.report.missing += found.lines.len() as u64;
+        self.report.problems.extend(found.lines);
+        self.report.missing_excluded = found.excluded;
+        self.report.pre_start_unproven = found.unproven;
+    }
+
+    /// For the loss gauge: one JSON line per prompt, answer part and call, whether a turn, a gap
+    /// or nothing holds it. `fold` marks a call of a run whose group rows paired, its command
+    /// text can never be on screen, only its count.
+    fn coverage(&mut self) {
+        let (folded, covered) = self.folded_and_covered();
+        let span = self.span();
+        let mut lines = Vec::new();
+        for (at, item) in self.items.iter().enumerate() {
+            let (kind, name, text) = match item {
+                Item::Typed { text, .. } => ("prompt", String::new(), text.clone()),
+                Item::Part { words, .. } => ("answer", String::new(), words.join(" ")),
+                Item::ToolUse { name, values, .. } => (
+                    "call",
+                    name.clone(),
+                    values.first().cloned().unwrap_or_default(),
+                ),
+                _ => continue,
+            };
+            let how = if self.turn_paired.contains(&at) {
+                "turn"
+            } else if self.gap_paired.contains(&at) {
+                "gap"
+            } else {
+                "none"
+            };
+            let text: String = text.chars().take(200).collect();
+            // Why an item in no turn and no gap is not counted as missing, or that it is.
+            let reason =
+                fate(at, item, &covered, &folded, &span, &ts_of).map_or("", Fate::coverage_reason);
+            lines.push(
+                serde_json::json!({
+                    "at": at, "kind": kind, "name": name, "text": text, "how": how,
+                    "reason": reason, "fold": folded.contains(&at),
+                })
+                .to_string(),
+            );
+        }
+        self.report.coverage = lines;
     }
 
     fn totals(&mut self) {
@@ -555,7 +755,7 @@ impl<'a> Matcher<'a> {
                 Item::Typed { .. } => 0,
                 Item::Part { .. } => 1,
                 Item::ToolUse { .. } | Item::Notice { .. } => 2,
-                Item::Result { .. } => continue,
+                Item::Result { .. } | Item::Thinking { .. } => continue,
             };
             total[kind] += 1;
             matched[kind] += u64::from(self.turn_paired.contains(&i));
@@ -566,6 +766,14 @@ impl<'a> Matcher<'a> {
     }
 }
 
+/// An unclassified gap that paired a call: its text and the marks the converter set on it.
+#[derive(Clone)]
+struct GapText {
+    text: String,
+    preview: bool,
+    running: bool,
+}
+
 /// Match `entries` against the Claude Code transcript `jsonl`. `start_ms` and `end_ms` are the
 /// wall clock of the recording, from its header.
 pub fn check_against(
@@ -573,6 +781,20 @@ pub fn check_against(
     jsonl: &str,
     start_ms: i64,
     end_ms: i64,
+) -> Result<CheckReport, String> {
+    check_against_full(entries, jsonl, start_ms, end_ms, &[], "")
+}
+
+/// The same, with the terminal widths of the recording (a word the terminal broke at one of them
+/// is found in its pieces) and `screen`, every distinct row the recording drew, one per line (an
+/// item from before the recording that was on screen is told from one that never was).
+pub fn check_against_full(
+    entries: &[Entry],
+    jsonl: &str,
+    start_ms: i64,
+    end_ms: i64,
+    widths: &[usize],
+    screen: &str,
 ) -> Result<CheckReport, String> {
     let items = read(jsonl);
     if items.is_empty() {
@@ -601,6 +823,8 @@ pub fn check_against(
         gap_paired: HashSet::new(),
         label_claimed: HashSet::new(),
         gap_texts: HashMap::new(),
+        widths,
+        screen: Screen::new(screen),
         claimed: HashSet::new(),
         age_doubts: Vec::new(),
         claiming: true,
@@ -635,7 +859,6 @@ pub fn check_against(
     let plan_of = |k: usize| chosen[k].map(|j| &all[k][j]);
     m.planned_at = (0..all.len()).filter_map(plan_of).map(|c| c.at).collect();
     let mut k = 0;
-    let mut events = Vec::new();
     for (at, entry) in entries.iter().enumerate() {
         let cut_follows = entries
             .get(at + 1)
@@ -644,9 +867,12 @@ pub fn check_against(
             (Role::Gap, Some(reason)) => {
                 *m.report.gaps.entry(gap_name(reason)).or_default() += 1;
                 if reason == GapReason::Unclassified {
-                    m.gap(entry);
+                    if is_old_prompt_text(entry, entries.get(at + 1)) {
+                        m.report.earlier_version_gaps += 1;
+                    } else {
+                        m.gap(entry);
+                    }
                 }
-                events.push(Event::Break);
             }
             _ => {
                 // The next planned turn bounds the positions a cut row may be unverified against.
@@ -654,18 +880,16 @@ pub fn check_against(
                     .find_map(plan_of)
                     .map_or(items.len(), |c| c.at);
                 m.turn(entry, plan_of(k), cut_follows, next_at);
-                events.push(
-                    m.last_used
-                        .map_or(Event::Break, |(a, b)| Event::Matched(a, b)),
-                );
                 k += 1;
             }
         }
     }
     m.uncovered_runs();
+    m.previews_found();
     m.judge_age_doubts();
-    m.missing(&events);
+    m.missing();
     m.report.wrong += u64::from(m.resume_pending);
     m.totals();
+    m.coverage();
     Ok(m.report)
 }

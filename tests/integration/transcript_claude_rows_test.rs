@@ -386,18 +386,20 @@ fn titled_footer_rule_closes_the_footer() {
 }
 
 #[test]
-fn thinking_summary_block_is_chrome() {
+fn thinking_summary_block_is_a_thinking_block_without_its_tail() {
     let rows = [
         white("⏺ checking the rules,"),
-        plain("  then going on. ·\u{a0}summary"),
+        dot("  then going on. ·\u{a0}summary", GREY),
         plain(""),
         white("⏺ the answer"),
     ];
     let parsed = parse_accounted(&rows).unwrap();
-    assert_eq!(parsed.rows[0], RowAccount::Chrome("thinking-summary"));
-    assert_eq!(parsed.rows[1], RowAccount::Chrome("thinking-summary"));
-    assert_eq!(parsed.blocks.len(), 1);
-    assert_eq!(parsed.blocks[0].text, "the answer");
+    assert_eq!(parsed.rows[0], RowAccount::InBlock(0));
+    assert_eq!(parsed.rows[1], RowAccount::InBlock(0));
+    assert_eq!(parsed.blocks.len(), 2);
+    assert_eq!(parsed.blocks[0].kind, BlockKind::Thinking);
+    assert_eq!(parsed.blocks[0].text, "checking the rules,\nthen going on.");
+    assert_eq!(parsed.blocks[1].text, "the answer");
 }
 
 #[test]
@@ -405,10 +407,11 @@ fn thinking_summary_tail_may_wrap_onto_its_own_row() {
     let rows = [
         white("⏺ checking the rules"),
         plain("  between the two."),
-        plain("  ·\u{a0}summary"),
+        dot("  ·\u{a0}summary", GREY),
     ];
     let parsed = parse_accounted(&rows).unwrap();
-    assert!(parsed.blocks.is_empty());
+    assert_eq!(parsed.blocks.len(), 1);
+    assert_eq!(parsed.blocks[0].kind, BlockKind::Thinking);
     assert_eq!(parsed.rows[2], RowAccount::Chrome("thinking-summary"));
 }
 
@@ -767,8 +770,8 @@ fn a_running_label_names_the_form_that_replaces_it() {
         Some("Ran 1 shell command")
     );
     assert_eq!(
-        key("Calling bifrost 2 times · 3s…").as_deref(),
-        Some("Called bifrost 2 times")
+        key("Calling toolhub 2 times · 3s…").as_deref(),
+        Some("Called toolhub 2 times")
     );
     assert_eq!(key("Reading 1 file…").as_deref(), Some("Read 1 file"));
     assert_eq!(
@@ -1202,4 +1205,83 @@ fn the_working_clock_is_read_from_the_spinner_row() {
         clock("✻ Crunched for 46m 43s · done Tuesday 10:57 PM"),
         None
     );
+}
+
+#[test]
+fn a_grey_prompt_under_the_queue_box_keeps_its_position_mark_with_the_colour_proof() {
+    use agr::terminal::Color;
+    let grey = |text: &str| {
+        let g = style(Color::Rgb(153, 153, 153), BG);
+        Row::new(text, g).with_after_marker(g)
+    };
+    let above = [
+        user("❯ asked"),
+        plain(""),
+        assistant(),
+        plain(""),
+        grey("❯ queued one"),
+    ];
+    let rows = page_with_box(&above, "❯ Press up to edit queued messages");
+    let parsed = parse_page_accounted(&rows).unwrap().unwrap();
+    let marks: Vec<Option<Repeat>> = parsed.blocks.iter().map(|b| b.repeat).collect();
+    // `user()` rows have no text style, only the grey one carries the colour proof.
+    assert_eq!(marks, vec![None, None, Some(Repeat::GreyInferred)]);
+}
+
+#[test]
+fn a_sticky_style_prompt_lower_on_an_inline_screen_is_still_a_prompt_block_with_its_text() {
+    // Inline rows have no header position: the mark only holds the block back for the ledger,
+    // the text and the kind stay, so nothing is suppressed here.
+    let rows = [
+        assistant(),
+        plain(""),
+        prompt_in("❯ lower prompt", Color::Rgb(255, 255, 255)),
+        plain("  second row"),
+    ];
+    let parsed = parse_accounted(&rows).unwrap();
+    let user = parsed
+        .blocks
+        .iter()
+        .find(|b| b.kind == BlockKind::User)
+        .expect("a prompt block");
+    assert_eq!(user.text, "lower prompt\nsecond row");
+    assert_eq!(user.repeat, Some(Repeat::Sticky));
+}
+
+/// The ledger key of a running group label (`Agent::call_key`) and the finished row the check
+/// pairs it with must name the same call: the finished row starts with the key.
+#[test]
+fn the_ledger_key_of_a_running_group_label_starts_the_finished_row() {
+    use agr::transcript::claude::Claude;
+    use agr::transcript::Agent;
+    let pairs = [
+        ("Running 3 shell commands · 4s…", "Ran 3 shell commands"),
+        ("Calling toolhub 2 times · 3s…", "Called toolhub 2 times"),
+        ("Reading 1 file…", "Read 1 file"),
+        ("Searching for 1 pattern…", "Searched for 1 pattern"),
+        ("Listing 1 directory…", "Listed 1 directory"),
+        (
+            "Calling toolhub, running 1 shell command…",
+            "Called toolhub, ran 1 shell command",
+        ),
+        (
+            "Searching for 2 patterns, calling X 2 times, running 1 shell command…",
+            "Searched for 2 patterns, called X 2 times, ran 1 shell command",
+        ),
+        (
+            "Running 1 shell command, writing 2 memories…",
+            "Ran 1 shell command, wrote 2 memories",
+        ),
+    ];
+    for (running, finished) in pairs {
+        let key = Claude.call_key(running).into_iter().next();
+        let key = key.unwrap_or_else(|| panic!("no key for {running:?}"));
+        assert!(
+            finished.starts_with(&key),
+            "{running:?} gives {key:?}, the finished row is {finished:?}"
+        );
+    }
+    // A clause nobody drew is not turned into a past tense.
+    let made_up = Claude.call_key("Calling X, flying 2 kites…");
+    assert_eq!(made_up, vec!["Called X, flying 2 kites".to_string()]);
 }

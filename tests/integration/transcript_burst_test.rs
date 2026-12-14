@@ -169,3 +169,77 @@ fn history_scrolled_past_its_markers_still_ends_at_the_idle_input_box() {
     let all = run(&cast, "scrolled.cast");
     assert_eq!(all.last().unwrap(), "new q", "{all:?}");
 }
+
+#[test]
+fn an_idle_frame_that_is_no_page_does_not_end_the_burst_before_its_history_is_read() {
+    let mut cast = Cast::new(40, 12).command("claude --resume abc");
+    cast.out(0.1, "\x1b[?1049h");
+    let old = [user("old q"), answer("old a")];
+    // The history is drawn with an idle input box, but the frame has no park pair: no page yet.
+    let unparked = page(&old).replace(&park(12), "");
+    cast.out(0.3, unparked);
+    // Seconds later the same screen is a complete page, the history is read now.
+    cast.out(9.0, page(&old));
+    let new = [user("old q"), answer("old a"), user("new q")];
+    cast.out(0.5, page(&new));
+    let all = run(&cast, "unparked.cast");
+    assert_eq!(all, vec!["old q*", "old a*", "new q"], "{all:?}");
+}
+
+#[test]
+fn a_resumed_session_without_history_ends_the_burst_at_the_empty_input_box() {
+    let mut cast = Cast::new(40, 12);
+    cast.out(0.1, "\x1b[?1049h");
+    let banner = banner("2.1.322");
+    cast.out(0.5, page(std::slice::from_ref(&banner)));
+    // The resume picker closes: the loading row, then the banner and an empty input box, no history.
+    let dialog = format!("\x1b[H\x1b[2J{}\x1b[12;1H", SPINNER);
+    cast.out(0.5, dialog);
+    cast.out(0.5, page(std::slice::from_ref(&banner)));
+    cast.out(5.0, page(&[banner.clone(), user("typed after the resume")]));
+    let all = run(&cast, "empty-resume.cast");
+    assert_eq!(all, vec!["typed after the resume"], "{all:?}");
+}
+
+#[test]
+fn an_idle_frame_that_is_skipped_as_overlay_does_not_end_the_burst() {
+    let mut cast = Cast::new(40, 12).command("claude --resume abc");
+    cast.out(0.1, "\x1b[?1049h");
+    let overlay = [
+        user("old q"),
+        answer("old a"),
+        // The pill as Claude Code draws it, white on the dark prompt background (ADR 3.4).
+        row("\x1b[48;2;55;55;55mJump to bottom (click) ↓\x1b[49m"),
+    ];
+    cast.out(0.3, page(&overlay));
+    let more = [
+        user("old q"),
+        answer("old a"),
+        user("old q2"),
+        answer("old a2"),
+    ];
+    cast.out(3.0, page(&more));
+    let all = run(&cast, "overlay-idle.cast");
+    assert_eq!(
+        all,
+        vec!["old q*", "old a*", "old q2*", "old a2*"],
+        "{all:?}"
+    );
+}
+
+#[test]
+fn an_empty_input_box_after_a_loading_row_on_an_unread_frame_does_not_end_the_burst() {
+    let mut cast = Cast::new(40, 12);
+    cast.out(0.1, "\x1b[?1049h");
+    let banner = banner("2.1.322");
+    cast.out(0.5, page(std::slice::from_ref(&banner)));
+    let dialog = format!("\x1b[H\x1b[2J{}\x1b[12;1H", SPINNER);
+    cast.out(0.5, dialog);
+    // The banner and an empty box without the park pair: no page, the history is not read yet.
+    let unparked = page(std::slice::from_ref(&banner)).replace(&park(12), "");
+    cast.out(0.5, unparked);
+    let history = [banner.clone(), user("old q"), answer("old a")].concat();
+    cast.out(5.0, page(&[history]));
+    let all = run(&cast, "loading-unread.cast");
+    assert_eq!(all, vec!["old q*", "old a*"], "{all:?}");
+}

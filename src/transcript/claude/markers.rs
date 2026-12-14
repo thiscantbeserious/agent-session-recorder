@@ -34,6 +34,8 @@ pub const ORG_CONFIG: &str = "org-config";
 pub const HOOK_TIMEOUT_NOTE: &str = "hook-timeout-note";
 pub const THOUGHT: &str = "thought";
 pub const THINKING_SUMMARY: &str = "thinking-summary";
+pub const NEW_TASK_HINT: &str = "new-task-hint";
+pub const PILL: &str = "new-messages-pill";
 
 /// The only names a `RowAccount::Chrome` may carry.
 pub const CHROME_RULES: &[&str] = &[
@@ -58,6 +60,8 @@ pub const CHROME_RULES: &[&str] = &[
     HOOK_TIMEOUT_NOTE,
     THOUGHT,
     THINKING_SUMMARY,
+    NEW_TASK_HINT,
+    PILL,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

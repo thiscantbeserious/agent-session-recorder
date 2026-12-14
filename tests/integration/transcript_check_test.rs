@@ -139,7 +139,7 @@ fn report_line_format() {
     let r = check(&entries, &lines);
     assert_eq!(
         r.line(),
-        "check: prompts 1/1 answers 1/1 tools 1/1 wrong 0 duplicates 0 stale-running 0 gaps collapsed=1 cut=0 unseen=0 unclassified=0 redrawn=0 redrawn-turns 0 wrong-flags 0 missing-flags 0 missing 0 erased-unsettled 0 overwritten-vanished 0 unverified 0 earlier-version-gaps 0 queued-preview-gaps 0"
+        "check: prompts 1/1 answers 1/1 tools 1/1 wrong 0 duplicates 0 stale-running 0 gaps collapsed=1 cut=0 unseen=0 unclassified=0 redrawn=0 redrawn-turns 0 wrong-flags 0 missing-flags 0 missing 0 erased-unsettled 0 overwritten-vanished 0 unverified 0 earlier-version-gaps 0 queued-preview-gaps 0 queued-preview-found 0 pre-start-unproven 0 answers-from-thinking 0"
     );
 }
 
@@ -360,8 +360,8 @@ fn duplicate_gaps_alone_pass() {
     let mut entries = vec![user("go")];
     entries.extend(gaps);
     let r = check(&entries, &lines);
-    assert!(r.ok(), "{}", r.line());
-    assert_eq!(r.duplicates, 0);
+    // Three gaps hold one call between them, the other call is drawn nowhere.
+    assert_eq!((r.wrong, r.duplicates), (0, 0), "{}", r.line());
     assert!(r.line().contains("unclassified=3"));
 }
 
@@ -464,9 +464,11 @@ fn problems_name_each_wrong_turn() {
         &lines,
     );
     assert_eq!(r.wrong, 2);
-    assert_eq!(r.problems.len(), 2);
+    // The misplaced "first" is in no turn, so it is missing as well.
+    assert_eq!(r.problems.len(), 3);
     assert!(r.problems[0].contains("order") && r.problems[0].contains("first"));
     assert!(r.problems[1].contains("no match") && r.problems[1].contains("never typed"));
+    assert!(r.problems[2].starts_with("missing:") && r.problems[2].contains("first"));
 }
 
 #[test]
@@ -1539,7 +1541,7 @@ fn a_tool_call_and_a_prompt_between_two_matched_turns_that_are_not_drawn_are_mis
 }
 
 #[test]
-fn a_gap_or_an_unmatched_turn_between_the_matched_turns_excuses_the_items_between() {
+fn a_gap_between_the_matched_turns_does_not_excuse_the_items_between() {
     let lines = [
         typed("go", 1),
         assistant_text("first part is here", 2),
@@ -1555,11 +1557,12 @@ fn a_gap_or_an_unmatched_turn_between_the_matched_turns_excuses_the_items_betwee
         ],
         &lines,
     );
-    assert_eq!(with_gap.missing, 0, "{:?}", with_gap.problems);
+    // A gap is no turn: the screen drew the answer, nothing in the output holds it.
+    assert_eq!(with_gap.missing, 1, "{:?}", with_gap.problems);
 }
 
 #[test]
-fn items_before_the_first_and_after_the_last_matched_turn_are_not_missing() {
+fn items_before_the_first_and_after_the_last_matched_turn_are_missing_too() {
     let lines = [
         typed("early", 1),
         assistant_text("first part is here", 2),
@@ -1570,6 +1573,19 @@ fn items_before_the_first_and_after_the_last_matched_turn_are_not_missing() {
         &[answer("first part is here"), answer("second part is here")],
         &lines,
     );
+    // Decision 36 widened: every item of the recording span that no turn holds, anywhere.
+    assert_eq!(r.missing, 2, "{:?}", r.problems);
+}
+
+#[test]
+fn an_item_stamped_before_the_recording_started_is_not_missing() {
+    // History of an older session in the chain that the recording never drew.
+    let lines = [
+        typed("old prompt from before", -100),
+        typed("go", 1),
+        assistant_text("first part is here", 2),
+    ];
+    let r = check(&[user("go"), answer("first part is here")], &lines);
     assert_eq!(r.missing, 0, "{:?}", r.problems);
 }
 
@@ -1672,7 +1688,14 @@ fn a_teammate_row_cannot_quote_the_line_of_another_notice_under_it() {
     );
     // No line under it pairs as before.
     let row = "Teammate @architect-b finished Position B is written and I wait for the other architect to answer me.";
-    assert!(check(&[user("go"), tool(row)], &lines).ok());
+    // The other architect's notice is drawn nowhere here, so it counts as missing.
+    let r = check(&[user("go"), tool(row)], &lines);
+    assert_eq!(
+        (r.wrong, r.duplicates, r.missing),
+        (0, 0, 1),
+        "{:?}",
+        r.problems
+    );
 }
 
 fn stop_result(text: &str) -> Vec<String> {
@@ -1749,15 +1772,15 @@ fn a_bare_stop_task_row_needs_a_stop_call() {
 fn a_calling_row_is_a_group_row_in_the_running_state() {
     let lines = [
         typed("go", 1),
-        tool_use("m1", "mcp__bifrost__search", json!({"q": "a"}), 2),
+        tool_use("m1", "mcp__toolhub__search", json!({"q": "a"}), 2),
         tool_result("m1", 3),
-        tool_use("m2", "mcp__bifrost__fetch", json!({"q": "b"}), 4),
+        tool_use("m2", "mcp__toolhub__fetch", json!({"q": "b"}), 4),
         tool_result("m2", 5),
     ];
     let shown = |row: &str| check(&[user("go"), tool(row)], &lines);
-    let r = shown("Calling bifrost 2 times…");
+    let r = shown("Calling toolhub 2 times…");
     assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
-    assert_eq!(shown("Calling bifrost 3 times…").wrong, 1, "count");
+    assert_eq!(shown("Calling toolhub 3 times…").wrong, 1, "count");
     assert_eq!(shown("Calling slack 2 times…").wrong, 1, "server");
 }
 
@@ -1765,20 +1788,20 @@ fn a_calling_row_is_a_group_row_in_the_running_state() {
 fn a_calling_row_may_name_shell_commands_too() {
     let lines = [
         typed("go", 1),
-        tool_use("m1", "mcp__bifrost__search", json!({"q": "a"}), 2),
+        tool_use("m1", "mcp__toolhub__search", json!({"q": "a"}), 2),
         tool_use("b1", "Bash", json!({"command": "curl -s x"}), 3),
     ];
     let shown = |row: &str| check(&[user("go"), tool(row)], &lines);
-    let r = shown("Calling bifrost, running 1 shell command…");
+    let r = shown("Calling toolhub, running 1 shell command…");
     assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
-    assert_eq!(shown("Calling bifrost, running 2 shell commands…").wrong, 1);
+    assert_eq!(shown("Calling toolhub, running 2 shell commands…").wrong, 1);
 }
 
 #[test]
 fn the_command_under_a_calling_row_must_be_one_of_its_calls() {
     let lines = [
         typed("go", 1),
-        tool_use("m1", "mcp__bifrost__search", json!({"q": "a"}), 2),
+        tool_use("m1", "mcp__toolhub__search", json!({"q": "a"}), 2),
         tool_use(
             "b1",
             "Bash",
@@ -1787,7 +1810,7 @@ fn the_command_under_a_calling_row_must_be_one_of_its_calls() {
         ),
     ];
     let shown = |under: &str| {
-        let row = format!("Calling bifrost, running 1 shell command…\n⎿  {under}");
+        let row = format!("Calling toolhub, running 1 shell command…\n⎿  {under}");
         check(&[user("go"), tool(&row)], &lines)
     };
     let r = shown("$ curl -s https://x.org/a");
@@ -1810,7 +1833,7 @@ fn a_web_search_row_pairs_with_the_query_of_a_web_search_call() {
         tool_use(
             "w1",
             "WebSearch",
-            json!({"query": "Bifrost MCP OAuth dynamic client registration", "allowed_domains": ["docs.getbifrost.ai"]}),
+            json!({"query": "Toolhub MCP OAuth dynamic client registration", "allowed_domains": ["docs.gettoolhub.ai"]}),
             2,
         ),
         tool_result("w1", 3),
@@ -1821,7 +1844,7 @@ fn a_web_search_row_pairs_with_the_query_of_a_web_search_call() {
             &lines,
         )
     };
-    let r = shown("Web Search(\"Bifrost MCP OAuth dynamic          client registration\")");
+    let r = shown("Web Search(\"Toolhub MCP OAuth dynamic          client registration\")");
     assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
     assert_eq!(shown("Web Search(\"Something else entirely\")").wrong, 1);
 }
@@ -2143,16 +2166,16 @@ fn the_interrupt_placeholder_prompts_are_never_drawn_so_they_are_not_missing() {
 }
 
 #[test]
-fn a_no_response_answer_and_the_spend_limit_text_are_not_missing() {
-    // Never drawn as an assistant row: `No response requested.` is in no recording, the spend
-    // limit text is the text of the tool turn's result row (ADR 8).
-    for text in [
-        "No response requested.",
+fn a_no_response_answer_is_not_missing_but_the_spend_limit_text_is_checkable() {
+    // `No response requested.` is in no recording (0 draws in 716 casts). The spend limit text is
+    // drawn (1,233 times, as a result row under teammate-failed rows), so it stays checkable.
+    let r = between_two_answers(assistant_text("No response requested.", 3));
+    assert_eq!(r.missing, 0, "{:?}", r.problems);
+    let r = between_two_answers(assistant_text(
         "You've hit your individual spend limit · run /usage-credits to ask your admin",
-    ] {
-        let r = between_two_answers(assistant_text(text, 3));
-        assert_eq!(r.missing, 0, "{text}: {:?}", r.problems);
-    }
+        3,
+    ));
+    assert_eq!(r.missing, 1, "{:?}", r.problems);
     // A real answer that starts alike is still missing.
     let r = between_two_answers(assistant_text(
         "No response requested from you, but here is the plan",
@@ -2168,7 +2191,7 @@ fn the_quoted_query_under_a_calling_row_is_an_argument_of_a_call() {
         tool_use(
             "m1",
             "mcp__claude_ai_Datadog_2__search_logs",
-            json!({"query": "kube_namespace:bifrost -\"request completed\""}),
+            json!({"query": "kube_namespace:toolhub -\"request completed\""}),
             2,
         ),
         tool_result("m1", 3),
@@ -2182,7 +2205,7 @@ fn the_quoted_query_under_a_calling_row_is_an_argument_of_a_call() {
             &lines,
         )
     };
-    let r = shown("\"kube_namespace:bifrost -\"request completed\"\"");
+    let r = shown("\"kube_namespace:toolhub -\"request completed\"\"");
     assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
     assert_eq!(
         shown("\"kube_namespace:other -\"request completed\"\"").wrong,
@@ -2274,7 +2297,13 @@ fn agent_lines() -> Vec<String> {
 
 #[test]
 fn an_agent_tree_row_pairs_with_the_agent_calls_it_lists() {
-    let shown = |row: &str| check(&[user("go"), tool(row)], &agent_lines());
+    // One row of the call list: the other agents are not the subject here.
+    let shown = |row: &str| {
+        let mut r = check(&[user("go"), tool(row)], &agent_lines());
+        r.problems.retain(|p| !p.starts_with("missing:"));
+        r.missing = 0;
+        r
+    };
     let running = "Running 2 implementer agents…\n ├ Stage 1 codec module · 0 tool uses\n │ ⎿  Initializing…\n └ Stage 2 config v4 · 0 tool uses\n   ⎿  Initializing…";
     let r = shown(running);
     assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
@@ -2425,7 +2454,7 @@ fn gap_with_different_text_is_duplicate() {
 }
 
 #[test]
-fn user_prompt_prefix_gap_is_duplicate() {
+fn a_user_prefix_gap_right_before_its_prompt_is_an_earlier_version_and_no_duplicate() {
     let lines = [typed("please fix the failing test in the parser", 1)];
     let r = check(
         &[
@@ -2434,8 +2463,9 @@ fn user_prompt_prefix_gap_is_duplicate() {
         ],
         &lines,
     );
-    // A prompt is never counted as an earlier version, and a prefix of it pairs with nothing.
-    assert_eq!((r.earlier_version_gaps, r.queued_preview_gaps), (0, 0));
+    // Decision 52 extended to prompts: at that position the start of the prompt is its old text.
+    assert_eq!((r.earlier_version_gaps, r.queued_preview_gaps), (1, 0));
+    assert_eq!(r.duplicates, 0);
 }
 
 #[test]
@@ -2806,9 +2836,657 @@ fn a_slash_command_entry_that_starts_with_the_message_tag_is_typed() {
 
 #[test]
 fn a_raw_teammate_message_with_rows_after_the_ellipsis_still_pairs_by_its_first_row() {
-    let body = "Another Claude session sent a message:\n<teammate-message teammate_id=\"writer-text\" color=\"purple\">\n{\"type\":\"idle_notification\",\"from\":\"writer-text\",\"idleReason\":\"available\"}\n</teammate-message>";
+    let body = "Another Claude session sent a message:\n<teammate-message teammate_id=\"writer-text\" color=\"purple\">\n{\"type\":\"idle_notification\",\"from\":\"writer-text\",\"idleReason\":\"available\"}\n</teammate-message>\ntests. In both, each side had only added code";
     let lines = [typed("go", 1), typed(body, 2)];
     let drawn = "Another Claude session sent a message: <teammate-message teammate_id=\"writer-text\" color=\"purple\"> {\"type\":\"idle_notification\",\"from\":\"writer-text\"…\ntests. In both, each side had only added code";
     let r = check(&[user("go"), user(drawn)], &lines);
     assert!(r.ok(), "{:?}", r.problems);
+}
+
+#[test]
+fn send_message_and_list_agents_calls_are_never_drawn_so_they_are_not_missing() {
+    // No `SendMessage(` or `ListAgents` row in any of the 716 archive casts (ADR 8, L8).
+    let lines = [
+        typed("go", 1),
+        tool_use(
+            "s1",
+            "SendMessage",
+            json!({"to": "builder", "message": "hold"}),
+            2,
+        ),
+        tool_result("s1", 3),
+        tool_use("l1", "ListAgents", json!({}), 4),
+        tool_result("l1", 5),
+        assistant_text("Done with the agents.", 6),
+    ];
+    let r = check(&[user("go"), answer("Done with the agents.")], &lines);
+    assert_eq!(r.missing, 0, "{:?}", r.problems);
+    // A call of another name is still missing.
+    let lines = [
+        typed("go", 1),
+        tool_use("s1", "SendMessageLater", json!({"to": "builder"}), 2),
+        tool_result("s1", 3),
+        assistant_text("Done with the agents.", 6),
+    ];
+    let r = check(&[user("go"), answer("Done with the agents.")], &lines);
+    assert_eq!(r.missing, 1, "{:?}", r.problems);
+}
+
+#[test]
+fn an_image_placeholder_needs_as_many_image_blocks_as_it_names() {
+    // Pair review of L5: the placeholder was stripped from both sides, so a text-only message
+    // matched `[Image #1] fix it` and a made-up placeholder passed.
+    let with_image = [typed_with_image("fix it", 1)];
+    let ok = check(&[user("[Image #1] fix it")], &with_image);
+    assert!(ok.ok(), "{:?}", ok.problems);
+    let text_only = [typed("fix it", 1)];
+    let wrong = check(&[user("[Image #1] fix it")], &text_only);
+    assert_eq!(wrong.wrong, 1, "{:?}", wrong.problems);
+    // Two placeholders on screen, one image block in the message.
+    let two = check(&[user("[Image #1] [Image #2] fix it")], &with_image);
+    assert_eq!(two.wrong, 1, "{:?}", two.problems);
+    // Whitespace elsewhere in the text still counts.
+    let spaced = [typed_with_image("fix  it now", 1)];
+    let r = check(&[user("[Image #1] fixit now")], &spaced);
+    assert_eq!(r.wrong, 1, "{:?}", r.problems);
+}
+
+#[test]
+fn rows_after_the_teammate_ellipsis_must_be_in_the_transcript_message() {
+    let body = "Another Claude session sent a message:\n<teammate-message teammate_id=\"writer-text\" color=\"purple\">\n{\"type\":\"idle_notification\",\"from\":\"writer-text\",\"idleReason\":\"available\"}\n</teammate-message>\nthe rows after hold the end of the message";
+    let lines = [typed("go", 1), typed(body, 2)];
+    let head = "Another Claude session sent a message: <teammate-message teammate_id=\"writer-text\" color=\"purple\"> {\"type\":\"idle_notification\",\"from\":\"writer-text\"…";
+    let ok = check(
+        &[
+            user("go"),
+            user(&format!(
+                "{head}\nthe rows after hold the end of the message"
+            )),
+        ],
+        &lines,
+    );
+    assert!(ok.ok(), "{:?}", ok.problems);
+    let made_up = check(
+        &[user("go"), user(&format!("{head}\nrows that nobody wrote"))],
+        &lines,
+    );
+    assert_eq!(made_up.wrong, 1, "{:?}", made_up.problems);
+}
+
+#[test]
+fn a_queue_preview_gap_pairs_with_the_next_equal_message_not_the_one_already_matched() {
+    // impl-boundaries: the same text typed twice a few seconds apart, the preview of the second
+    // stands between the two turns.
+    let lines = [typed("go", 1), typed("idk", 2), typed("idk", 5)];
+    let r = check(
+        &[
+            user("go"),
+            user("idk"),
+            gap_text("idk").queue_preview(),
+            user("idk"),
+        ],
+        &lines,
+    );
+    assert_eq!(r.duplicates, 0, "{:?}", r.problems);
+    assert_eq!(r.queued_preview_gaps, 1);
+    // Without a later equal message the gap is a duplicate of the turn before it.
+    let once = [typed("go", 1), typed("idk", 2)];
+    let r = check(
+        &[user("go"), user("idk"), gap_text("idk").queue_preview()],
+        &once,
+    );
+    assert_eq!(r.duplicates, 1, "{:?}", r.problems);
+}
+
+fn check_screen(entries: &[Entry], lines: &[String], screen: &str) -> CheckReport {
+    agr::transcript::claude::check_against_full(
+        entries,
+        &lines.concat(),
+        START_MS,
+        END_MS,
+        &[],
+        screen,
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_item_from_before_the_recording_counts_when_its_text_was_on_screen() {
+    // A resumed recording redraws old history: an old prompt the screen showed and the output lost.
+    let lines = [
+        typed("an old prompt the resume drew again", -100),
+        typed("go", 1),
+        assistant_text("first part is here", 2),
+    ];
+    let entries = [user("go"), answer("first part is here")];
+    let drawn = check_screen(&entries, &lines, "an old prompt the resume drew again");
+    assert_eq!(drawn.missing, 1, "{:?}", drawn.problems);
+    assert_eq!(drawn.pre_start_unproven, 0);
+    // Never on screen: not proven lost, counted as pre-start unproven instead.
+    let never = check_screen(&entries, &lines, "something else entirely");
+    assert_eq!(never.missing, 0, "{:?}", never.problems);
+    assert_eq!(never.pre_start_unproven, 1);
+}
+
+#[test]
+fn a_lost_notice_is_missing_and_a_drawn_one_is_not() {
+    let lines = [
+        typed("go", 1),
+        notification(
+            "Background command \"cargo test\" completed (exit code 0)",
+            2,
+        ),
+        assistant_text("first part is here", 3),
+    ];
+    let lost = check(&[user("go"), answer("first part is here")], &lines);
+    assert_eq!(lost.missing, 1, "{:?}", lost.problems);
+    let drawn = check(
+        &[
+            user("go"),
+            tool("Background command \"cargo test\" completed (exit code 0)"),
+            answer("first part is here"),
+        ],
+        &lines,
+    );
+    assert_eq!(drawn.missing, 0, "{:?}", drawn.problems);
+}
+
+#[test]
+fn a_usage_limit_notice_is_checkable_because_casts_draw_it() {
+    // Architect: `Usage limit reached · continuing automatically at …` is a tool turn in 0toakjc and
+    // `Compacted while idle` rows are drawn in 9 casts, so they are no blanket exclusion.
+    let lines = [
+        typed("go", 1),
+        system_notice(
+            "Usage limit reached · continuing automatically at 6:20pm · esc to cancel",
+            2,
+        ),
+        system_notice("Compacted while idle, before the prompt cache expired", 3),
+        assistant_text("first part is here", 4),
+    ];
+    let lost = check(&[user("go"), answer("first part is here")], &lines);
+    assert_eq!(lost.missing, 2, "{:?}", lost.problems);
+    let drawn = check(
+        &[
+            user("go"),
+            tool("Usage limit reached · continuing automatically at 6:20pm · esc to cancel"),
+            answer("first part is here"),
+        ],
+        &lines,
+    );
+    assert_eq!(drawn.missing, 1, "{:?}", drawn.problems);
+}
+
+#[test]
+fn a_user_gap_that_is_the_start_of_the_next_prompt_is_an_earlier_version() {
+    // Decision 52 extended: a prompt that grew leaves its old text as a gap right before it.
+    let lines = [typed("please fix the failing test in the parser", 1)];
+    let r = check(
+        &[
+            gap_text("please fix the failing"),
+            user("please fix the failing test in the parser"),
+        ],
+        &lines,
+    );
+    assert_eq!(r.earlier_version_gaps, 1, "{:?}", r.problems);
+    assert_eq!(r.duplicates, 0);
+    // Not at that position: another turn stands between, so the text alone proves nothing.
+    let lines = [
+        typed("please fix the failing test in the parser", 1),
+        typed("and then run everything", 2),
+    ];
+    let apart = check(
+        &[
+            gap_text("please fix the failing"),
+            user("and then run everything"),
+            user("please fix the failing test in the parser"),
+        ],
+        &lines,
+    );
+    assert_eq!(apart.earlier_version_gaps, 0, "{:?}", apart.problems);
+    // Not a prefix at a word boundary.
+    let lines = [typed("please fix the failing test in the parser", 1)];
+    let cut = check(
+        &[
+            gap_text("please fix the fail"),
+            user("please fix the failing test in the parser"),
+        ],
+        &lines,
+    );
+    assert_eq!(cut.earlier_version_gaps, 0, "{:?}", cut.problems);
+}
+
+#[test]
+fn a_queue_preview_without_a_delivered_turn_is_found_in_the_transcript() {
+    // impl-toolrows: a grey-only preview, no equal user turn in the output, the transcript has the
+    // message. Its own number, neither missing nor wrong.
+    let lines = [
+        typed("go", 1),
+        typed("also run the whole suite once more", 2),
+    ];
+    let found = check(
+        &[
+            user("go"),
+            gap_text("also run the whole suite once more").queue_preview(),
+        ],
+        &lines,
+    );
+    assert_eq!(found.queued_preview_found, 1, "{:?}", found.problems);
+    assert_eq!(
+        (found.missing, found.duplicates),
+        (0, 0),
+        "{:?}",
+        found.problems
+    );
+    // A cut preview (`…`) is the start of the message.
+    let cut = check(
+        &[user("go"), gap_text("also run the whole…").queue_preview()],
+        &lines,
+    );
+    assert_eq!(cut.queued_preview_found, 1, "{:?}", cut.problems);
+    assert_eq!(cut.missing, 0, "{:?}", cut.problems);
+    // In neither: the gap stays a visible gap and the message stays missing.
+    let nowhere = check(
+        &[user("go"), gap_text("text nobody typed").queue_preview()],
+        &lines,
+    );
+    assert_eq!(nowhere.queued_preview_found, 0);
+    assert_eq!(nowhere.missing, 1, "{:?}", nowhere.problems);
+    // Without the converter's mark it is no preview.
+    let plain = check(
+        &[user("go"), gap_text("also run the whole suite once more")],
+        &lines,
+    );
+    assert_eq!(plain.queued_preview_found, 0);
+}
+
+#[test]
+fn a_redrawn_prompt_takes_the_old_copy_of_its_text_not_the_one_typed_after_the_resume() {
+    // 0toboq4: the pasted prompt is in the transcript twice, as history from before the recording
+    // and typed again 7 s after it started. The resumed history draws the old one.
+    let text = "Created fresh repository and checked out the branch";
+    let lines = [typed(text, -20), typed(text, 7)];
+    let r = check(&[redrawn(TurnRole::User, text)], &lines);
+    assert_eq!((r.wrong_flags, r.missing_flags), (0, 0), "{:?}", r.problems);
+    // A turn that is not redrawn is the new one.
+    let new = check(&[user(text)], &lines);
+    assert_eq!(
+        (new.wrong_flags, new.missing_flags),
+        (0, 0),
+        "{:?}",
+        new.problems
+    );
+}
+
+#[test]
+fn a_queued_copy_of_a_typed_prompt_is_not_a_second_screen_event() {
+    // impl-diag, 0toboo3: the text is in the transcript as a queued message and again as the typed
+    // one that absorbed it, the screen draws it once.
+    let text = "Not verified at all: a replication of the scale finding is still open";
+    let lines = [typed("go", 1), queued(text, 2), typed(text, 40)];
+    let r = check(&[user("go"), user(text)], &lines);
+    assert_eq!(r.missing, 0, "{:?}", r.problems);
+    assert!(r.ok(), "{:?}", r.problems);
+    // The same text typed twice by hand is two messages: the second one is missing when drawn once.
+    let twice = [typed("go", 1), typed(text, 2), typed(text, 40)];
+    let r = check(&[user("go"), user(text)], &twice);
+    assert_eq!(r.missing, 1, "{:?}", r.problems);
+}
+
+#[test]
+fn a_short_pre_start_head_is_on_screen_only_as_a_whole_row() {
+    // Pair review: `continue` is a substring of any screen, only a whole drawn row proves it.
+    let lines = [
+        typed("continue", -100),
+        typed("go", 1),
+        assistant_text("first part is here", 2),
+    ];
+    let entries = [user("go"), answer("first part is here")];
+    let row = check_screen(&entries, &lines, "some row\n❯ continue\nother row");
+    assert_eq!(row.missing, 1, "{:?}", row.problems);
+    assert_eq!(row.pre_start_unproven, 0);
+    // Only inside another row: not proven, so not missing but pre-start unproven.
+    let inside = check_screen(&entries, &lines, "I will continue with the plan later");
+    assert_eq!(inside.missing, 0, "{:?}", inside.problems);
+    assert_eq!(inside.pre_start_unproven, 1);
+}
+
+#[test]
+fn a_short_redrawn_prompt_found_as_a_whole_drawn_row_counts_as_missing() {
+    // Architect decision: every pre-start item needs on-screen proof, inside a redraw burst too.
+    let lines = [
+        typed("first old prompt of the history", -300),
+        typed("yes", -200),
+        typed("second old prompt of the history", -100),
+        typed("go", 1),
+    ];
+    let entries = [
+        redrawn(TurnRole::User, "first old prompt of the history"),
+        redrawn(TurnRole::User, "second old prompt of the history"),
+        user("go"),
+    ];
+    let r = check_screen(&entries, &lines, "first old prompt of the history\n❯ yes\n");
+    assert_eq!(r.missing, 1, "{:?}", r.problems);
+    assert_eq!(r.pre_start_unproven, 0);
+}
+
+#[test]
+fn a_short_earlier_prompt_with_no_drawn_row_is_pre_start_unproven() {
+    // No whole row proves it, inside a redraw burst or not: unproven, never missing, never dropped.
+    let lines = [
+        typed("first old prompt of the history", -300),
+        typed("yes", -200),
+        typed("second old prompt of the history", -100),
+        typed("go", 1),
+    ];
+    let entries = [
+        redrawn(TurnRole::User, "first old prompt of the history"),
+        redrawn(TurnRole::User, "second old prompt of the history"),
+        user("go"),
+    ];
+    let burst = check_screen(&entries, &lines, "yes, and more on this row");
+    assert_eq!(burst.missing, 0, "{:?}", burst.problems);
+    assert_eq!(burst.pre_start_unproven, 1);
+    let outside = check_screen(&[user("go")], &[typed("yes", -200), typed("go", 1)], "");
+    assert_eq!(outside.missing, 0, "{:?}", outside.problems);
+    assert_eq!(outside.pre_start_unproven, 1);
+    assert!(
+        outside.line().contains("pre-start-unproven 1"),
+        "{}",
+        outside.line()
+    );
+}
+
+#[test]
+fn coverage_says_missing_for_a_pre_start_item_on_screen_and_unproven_otherwise() {
+    let lines = [
+        typed("an old prompt the resume drew again", -100),
+        typed("another old prompt the screen never drew", -90),
+        typed("go", 1),
+    ];
+    let r = check_screen(&[user("go")], &lines, "an old prompt the resume drew again");
+    let reason = |what: &str| -> String {
+        let l = r.coverage.iter().find(|l| l.contains(what)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        v["reason"].as_str().unwrap_or_default().to_string()
+    };
+    assert_eq!(reason("resume drew again"), "missing");
+    assert_eq!(reason("never drew"), "before_recording_unproven");
+}
+
+#[test]
+fn a_never_drawn_kind_counts_again_in_a_recording_that_drew_it() {
+    // Measured over the 716 casts: `[Request interrupted by user]` is drawn 41 times in 15 casts,
+    // `ListAgents` in 1. The exclusion holds only for a recording whose screen shows no such row.
+    let lines = [
+        typed("go", 1),
+        assistant_text("first part is here", 2),
+        typed("[Request interrupted by user]", 3),
+        tool_use("l1", "ListAgents", json!({}), 4),
+        tool_result("l1", 5),
+        assistant_text("third part is here", 6),
+    ];
+    let entries = [
+        user("go"),
+        answer("first part is here"),
+        answer("third part is here"),
+    ];
+    let silent = check_screen(&entries, &lines, "some row");
+    assert_eq!(silent.missing, 0, "{:?}", silent.problems);
+    let drawn = check_screen(
+        &entries,
+        &lines,
+        "⎿ [Request interrupted by user]\nListAgents(",
+    );
+    assert_eq!(drawn.missing, 2, "{:?}", drawn.problems);
+}
+
+#[test]
+fn coverage_says_for_every_item_whether_a_turn_a_gap_or_nothing_holds_it() {
+    let lines = [
+        typed("go", 1),
+        assistant_text("Told you.", 2),
+        bash("b1", "make first", 3),
+        bash("b2", "make second", 4),
+        bash("b3", "make third", 5),
+        tool_result("b1", 6),
+        tool_result("b2", 6),
+        tool_result("b3", 6),
+    ];
+    let rows = [
+        user("go"),
+        answer("Told you."),
+        tool("Ran 1 shell command"),
+        gap_text("Bash(make second)"),
+    ];
+    let r = check(&rows, &lines);
+    let line = |what: &str| {
+        r.coverage
+            .iter()
+            .find(|l| l.contains(what))
+            .unwrap_or_else(|| panic!("no coverage line for {what}: {:?}", r.coverage))
+            .clone()
+    };
+    let field = |l: &str, key: &str| {
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        v[key].as_str().unwrap_or_default().to_string()
+    };
+    assert_eq!(field(&line("go"), "how"), "turn");
+    assert_eq!(field(&line("told you"), "how"), "turn");
+    assert_eq!(field(&line("make first"), "how"), "turn");
+    assert_eq!(field(&line("make second"), "how"), "gap");
+    assert_eq!(field(&line("make third"), "how"), "none");
+    // The group row paired in this run, so the calls are folded.
+    assert_eq!(field(&line("make third"), "kind"), "call");
+    assert!(line("make third").contains("\"fold\":true"));
+    // The report itself does not change with the dump.
+    assert!(!r.ok());
+}
+
+#[test]
+fn coverage_holds_items_the_missing_rule_leaves_out_with_the_reason() {
+    // Every item of the transcript has a line. Those in no turn and no gap say why: the missing
+    // rule leaves them out (never drawn, folded in a run, before or after the recording) or they
+    // are simply missing.
+    let lines = [
+        typed("old prompt", -50),
+        bash("b0", "make before", -40),
+        tool_result("b0", -39),
+        typed("go", 1),
+        typed("[Request interrupted by user]", 2),
+        bash("b1", "make first", 3),
+        bash("b2", "make second", 4),
+        tool_result("b1", 5),
+        tool_result("b2", 5),
+        assistant_text("Plain answer.", 6),
+        assistant_text("Lost answer.", 7),
+        bash("b9", "make after", 1_000_000),
+        tool_result("b9", 1_000_001),
+    ];
+    let rows = [
+        user("go"),
+        tool("Ran 1 shell command"),
+        answer("Plain answer."),
+    ];
+    let r = check(&rows, &lines);
+    let reason = |what: &str| -> (String, String) {
+        let l = r
+            .coverage
+            .iter()
+            .find(|l| l.contains(what))
+            .unwrap_or_else(|| panic!("no coverage line for {what}: {:?}", r.coverage));
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        (
+            v["how"].as_str().unwrap_or_default().to_string(),
+            v["reason"].as_str().unwrap_or_default().to_string(),
+        )
+    };
+    assert_eq!(
+        reason("old prompt"),
+        ("none".into(), "before_recording_unproven".into())
+    );
+    assert_eq!(
+        reason("make before"),
+        ("none".into(), "before_recording_unproven".into())
+    );
+    assert_eq!(
+        reason("Request interrupted"),
+        ("none".into(), "never_drawn".into())
+    );
+    assert_eq!(reason("make first"), ("turn".into(), String::new()));
+    assert_eq!(reason("make second"), ("none".into(), "folded".into()));
+    assert_eq!(reason("lost answer"), ("none".into(), "missing".into()));
+    assert_eq!(
+        reason("make after"),
+        ("none".into(), "after_recording".into())
+    );
+}
+
+#[test]
+fn coverage_files_every_pre_start_item_as_unproven_whatever_its_position() {
+    // A pre-start stamp alone does not prove the item was never on screen: before the first
+    // matched turn, after it, or with no turn matched at all, the gauge counts possible loss.
+    let lines = [
+        typed("old prompt", -50),
+        typed("go", 1),
+        assistant_text("Plain answer.", 2),
+        assistant_text("Stamped early answer.", -3),
+    ];
+    let reason_in = |r: &CheckReport, what: &str| -> String {
+        let l = r
+            .coverage
+            .iter()
+            .find(|l| l.contains(what))
+            .unwrap_or_else(|| panic!("no coverage line for {what}: {:?}", r.coverage));
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        v["reason"].as_str().unwrap_or_default().to_string()
+    };
+    let r = check(&[user("go"), answer("Plain answer.")], &lines);
+    assert_eq!(reason_in(&r, "old prompt"), "before_recording_unproven");
+    assert_eq!(reason_in(&r, "early answer"), "before_recording_unproven");
+    // No turn matches at all.
+    let none = check(&[user("something else")], &lines);
+    assert_eq!(reason_in(&none, "old prompt"), "before_recording_unproven");
+    assert_eq!(
+        reason_in(&none, "early answer"),
+        "before_recording_unproven"
+    );
+}
+
+#[test]
+fn a_running_row_gap_of_the_call_a_later_group_row_pairs_is_an_earlier_version() {
+    // Decision 52 extended: a running label with its shown command is the earlier version of the
+    // finished group row that folds the same call. The call is the key, not the text.
+    let lines = [
+        typed("go", 1),
+        bash("b1", "make first", 2),
+        tool_result("b1", 3),
+    ];
+    let running = "Building the first target · 5s\n⎿  $ make first";
+    let r = check(
+        &[
+            user("go"),
+            gap_text(running).running_version(),
+            tool("Ran 1 shell command"),
+        ],
+        &lines,
+    );
+    assert_eq!(r.duplicates, 0, "{:?}", r.problems);
+    assert_eq!(r.earlier_version_gaps, 1, "{:?}", r.problems);
+    // A running group label without a command is the same.
+    let group = check(
+        &[
+            user("go"),
+            gap_text("Running 1 shell command…\n⎿  $ make first").running_version(),
+            tool("Ran 1 shell command"),
+        ],
+        &lines,
+    );
+    assert_eq!(group.duplicates, 0, "{:?}", group.problems);
+    assert_eq!(group.earlier_version_gaps, 1, "{:?}", group.problems);
+}
+
+#[test]
+fn a_gap_that_is_no_running_row_or_names_another_call_stays_counted() {
+    let lines = [
+        typed("go", 1),
+        bash("b1", "make first", 2),
+        bash("b2", "make second", 3),
+        tool_result("b1", 4),
+        tool_result("b2", 4),
+    ];
+    // The same call, but the gap is the text of a finished own row, not a running row.
+    let finished = check(
+        &[
+            user("go"),
+            gap_text("Bash(make first)"),
+            tool("Ran 2 shell commands"),
+        ],
+        &lines,
+    );
+    assert_eq!(finished.earlier_version_gaps, 0, "{:?}", finished.problems);
+    assert_eq!(finished.duplicates, 1, "{:?}", finished.problems);
+    // A running gap of the second call, the group row folds only the first: no explanation.
+    let other = check(
+        &[
+            user("go"),
+            gap_text("Building the second target · 5s\n⎿  $ make second").running_version(),
+            tool("Ran 1 shell command"),
+        ],
+        &lines,
+    );
+    assert_eq!(other.earlier_version_gaps, 0, "{:?}", other.problems);
+}
+
+#[test]
+fn a_finished_gap_of_the_same_call_with_its_output_is_a_duplicate_not_an_earlier_version() {
+    // The text shape `⎿ $ cmd` is also a finished row with its output. Only the mark the
+    // converter sets on a replaced running row makes a gap an earlier version.
+    let lines = [
+        typed("go", 1),
+        bash("b1", "make first", 2),
+        tool_result("b1", 3),
+    ];
+    let finished = "Building the first target\n⎿  $ make first\n⎿  done";
+    let r = check(
+        &[user("go"), gap_text(finished), tool("Ran 1 shell command")],
+        &lines,
+    );
+    assert_eq!(r.duplicates, 1, "{:?}", r.problems);
+    assert_eq!(r.earlier_version_gaps, 0, "{:?}", r.problems);
+}
+
+#[test]
+fn a_single_clause_label_with_calling_or_writing_is_no_group_row() {
+    // `Writing the report…` has no count and `Calling it a day…` names no MCP server (a server
+    // is one word or title-cased words like `Claude Docs`): they are labels of a shell command
+    // like any other verb, paired by the command under them.
+    let lines = [typed("go", 1), bash("b1", "ls", 2)];
+    for label in [
+        "Drafting the report…",
+        "Writing the report…",
+        "Calling it a day…",
+        "Calling the API…",
+        "Calling tests…",
+    ] {
+        let row = format!("{label}\n⎿  $ ls");
+        let r = check(&[user("go"), tool(&row)], &lines);
+        assert!(r.ok(), "{label}: {}\n{:?}", r.line(), r.problems);
+    }
+}
+
+#[test]
+fn a_one_word_calling_row_is_a_group_row_only_with_an_mcp_call_of_that_server() {
+    let lines = [
+        typed("go", 1),
+        tool_use("m1", "mcp__toolhub__search", json!({"q": "a"}), 2),
+        tool_result("m1", 3),
+    ];
+    let r = check(&[user("go"), tool("Calling toolhub…")], &lines);
+    assert!(r.ok(), "{}\n{:?}", r.line(), r.problems);
+    // `tests` is no server of the transcript, the row is a label and a made-up one.
+    assert_eq!(
+        check(&[user("go"), tool("Calling tests…")], &lines).wrong,
+        1
+    );
 }

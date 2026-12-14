@@ -1,6 +1,9 @@
 //! Full-screen pages: the live window and its alignment with the previous page (ADR 6.4.1).
 
-use super::matching::{equal, identity, running_rows, same_block, without_counter, Cand};
+use super::matching::{
+    cut_to_base, equal, running_rows, same_block, same_identity, shrink_base, without_counter, Cand,
+};
+use super::retire::{see_view, Slot};
 use super::{Body, Gap, Item, Ledger, Live};
 use crate::transcript::{Block, BlockKind, PlainGap, ToolState};
 
@@ -53,6 +56,7 @@ impl Ledger {
         time_ms: u64,
         calls: Option<super::CallKey>,
     ) -> Result<(), String> {
+        self.settle_gaps();
         self.pages += 1;
         if page.is_empty() {
             return Ok(());
@@ -69,9 +73,42 @@ impl Ledger {
             Some(calls) => rest.iter().map(|b| Cand::keyed(b, calls)).collect(),
             None => rest.iter().map(Cand::new).collect(),
         };
+        let labels: Vec<(String, String)> = cands
+            .windows(2)
+            .filter_map(|w| {
+                let (a, t) = (&w[0], &w[1]);
+                (a.block.kind == BlockKind::Assistant && matches!(t.block.kind, BlockKind::Tool(_)))
+                    .then(|| (a.key.norm.clone(), t.key.head.clone()))
+            })
+            .collect();
+        let in_window: Vec<(u64, bool)> = self.window.iter().map(|l| (l.id, l.committed)).collect();
         self.place(cut, &cands, time_ms, redrawn);
+        self.audit_exits(&in_window);
+        // Only a placed page proves the label: its tool block is in the window then. A skipped
+        // page holds it nowhere, a cut by it would lose the label.
+        if self.skipped_last.is_none() {
+            self.labels.extend(labels);
+            self.placed_pages += 1;
+        }
         self.check_closed(before, page.len())?;
         self.check_window()
+    }
+
+    /// A block that was in the window and is not now must have been committed, retired as a gap or
+    /// replaced by a named rule. Any other exit is a silent loss: it is listed, and a debug build
+    /// stops.
+    fn audit_exits(&mut self, before: &[(u64, bool)]) {
+        let now: std::collections::HashSet<u64> = self.window.iter().map(|l| l.id).collect();
+        let gone: Vec<u64> = before
+            .iter()
+            .filter(|(id, committed)| !committed && !now.contains(id) && !self.exited.contains(id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            let text = self.seen.remove(&id).unwrap_or_default();
+            debug_assert!(false, "a block left the window silently: {text}");
+            self.silent.push(text);
+        }
     }
 
     fn check_window(&self) -> Result<(), String> {
@@ -187,17 +224,19 @@ impl Ledger {
         // A running tool that got another label is the same call by its command row, but only
         // when exactly one running block of the window and one of the page have that command:
         // two real calls with one command at once must not merge.
-        let count = |rows: &str, blocks: &mut dyn Iterator<Item = &Block>| {
-            blocks
-                .filter(|b| running_rows(b).as_deref() == Some(rows))
-                .count()
+        // The command rows of each block, collapsed once per page.
+        let w_rows: Vec<Option<String>> =
+            self.window.iter().map(|l| running_rows(&l.block)).collect();
+        let p_rows: Vec<Option<String>> = cands.iter().map(|c| running_rows(c.block)).collect();
+        let count = |rows: &str, all: &[Option<String>]| {
+            all.iter().filter(|r| r.as_deref() == Some(rows)).count()
         };
         let same = |w: usize, p: usize| {
             let live = &self.window[w];
             if same_block((&live.block, &live.key), (cands[p].block, &cands[p].key)) {
                 return true;
             }
-            // `Calling bifrost…` and `Called bifrost` differ in the label: one block only when
+            // `Calling toolhub…` and `Called toolhub` differ in the label: one block only when
             // exactly one running block of the window names the call and one finished block
             // of the page holds it.
             let names = |l: &Live, q: usize| {
@@ -216,11 +255,8 @@ impl Ledger {
             {
                 return true;
             }
-            match (running_rows(&live.block), running_rows(cands[p].block)) {
-                (Some(a), Some(b)) if a == b => {
-                    count(&a, &mut self.window.iter().map(|l| &l.block)) == 1
-                        && count(&a, &mut cands.iter().map(|c| c.block)) == 1
-                }
+            match (&w_rows[w], &p_rows[p]) {
+                (Some(a), Some(b)) if a == b => count(a, &w_rows) == 1 && count(a, &p_rows) == 1,
                 _ => false,
             }
         };
@@ -267,7 +303,14 @@ impl Ledger {
         }
     }
 
+    fn next_id_of(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
     fn new_live(&mut self, cand: &Cand, time_ms: u64, redrawn: bool) -> Live {
+        let id = self.next_id_of();
+        self.seen.insert(id, cand.block.text.clone());
         let turn = !matches!(cand.block.kind, BlockKind::Unknown | BlockKind::Cut);
         self.turn_starts += u64::from(turn && cand.block.kind == BlockKind::User);
         self.counts.new += 1;
@@ -281,6 +324,9 @@ impl Ledger {
             committed: false,
             frames: 1,
             versions: 1,
+            base: None,
+            views: Vec::new(),
+            id,
         }
     }
 
@@ -289,6 +335,9 @@ impl Ledger {
             return;
         }
         self.counts.committed += 1;
+        self.exited.insert(live.id);
+        let mut live = live;
+        self.settle_prompt(&mut live);
         self.held.insert(live.key.norm.clone());
         let running = live.block.kind == BlockKind::Tool(ToolState::Running);
         let body = Body::Block {
@@ -302,6 +351,7 @@ impl Ledger {
             body,
             frames: live.frames,
             versions: live.versions,
+            id: Some(live.id),
         });
         // The call is certain, but its end was never seen: a cut gap follows the turn (decision
         // 43). A tool still running on the last screen has nothing cut, the recording ended.
@@ -325,6 +375,7 @@ impl Ledger {
             body: Body::Gap(gap),
             frames: u32::MAX,
             versions: 1,
+            id: None,
         });
     }
 
@@ -402,6 +453,7 @@ impl Ledger {
         time_ms: u64,
         redrawn: bool,
     ) {
+        self.slides += 1;
         let end_w = run.wi + run.len;
         let end_p = run.pi + run.len;
         let dropped_turn =
@@ -420,19 +472,22 @@ impl Ledger {
             self.note_skipped_news(cut, cands, time_ms);
             return self.skip_page(cut, cands, time_ms, "skipped-scrolled-up");
         }
-        self.flush_dialog();
         let mut old: Vec<Live> = std::mem::take(&mut self.window);
         let tail = old.split_off(end_w);
         let matched = old.split_off(run.wi);
-        let gone: Vec<String> = old.iter().map(|l| l.key.norm.clone()).collect();
+        let gone: Vec<String> = old.iter().map(|l| l.block.text.clone()).collect();
         old.into_iter().for_each(|live| self.commit(live));
         self.counts.matched += matched.len() as u64 + u64::from(cut.is_some());
         self.cut_pending = false;
         let mut front: Vec<Live> = Vec::new();
-        let previous: Vec<&str> = gone
+        // The blocks that scrolled off the top by the last slide that moved something still cover
+        // the fragment of their tail that stands alone at the top of the pages after it.
+        let scrolled = self.scrolled.clone();
+        let previous: Vec<String> = gone
             .iter()
-            .chain(matched.iter().map(|l| &l.key.norm))
-            .map(String::as_str)
+            .cloned()
+            .chain(matched.iter().map(|l| l.block.text.clone()))
+            .chain(scrolled)
             .collect();
         for c in &cands[..run.pi] {
             if self.covered(c, &previous) {
@@ -441,27 +496,42 @@ impl Ledger {
                 front.push(self.new_live(c, time_ms, redrawn));
             }
         }
+        if !gone.is_empty() {
+            self.scrolled = gone;
+        } else if run.pi == 0 {
+            self.scrolled.clear();
+        }
         let mut window: Vec<Live> = front;
         let updated = matched
             .into_iter()
             .zip(&cands[run.pi..end_p])
             .map(|(live, c)| {
-                let same = identity(&live.block) == identity(c.block);
+                self.check_version(&live, c.block);
+                let mut live = live;
+                see_view(&mut live, &c.key.norm, c);
+                // A page that shows less than before proves the rest was never the block's.
+                let base = shrink_base(&live.key, &c.key, live.base.clone());
+                let (block, key) = cut_to_base(c.block, &c.key, &base, &self.labels);
+                let same = same_identity((&live.block, &live.key), (&block, &key));
                 Live {
-                    block: c.block.clone(),
-                    key: c.key.clone(),
+                    block,
+                    key,
                     frames: if same { live.frames + 1 } else { 1 },
                     versions: live.versions + u32::from(!same),
+                    base,
                     ..live
                 }
             });
         window.extend(updated);
         let fresh = self.replace_tail(&mut window, tail, &cands[end_p..]);
-        let more: Vec<Live> = fresh
-            .iter()
-            .map(|c| self.new_live(c, time_ms, redrawn))
-            .collect();
-        window.extend(more);
+        let fresh = self.restore_ghosts(&window, fresh, redrawn);
+        for slot in fresh {
+            let live = match slot {
+                Slot::Old(live) => live,
+                Slot::New(c) => self.new_live(c, time_ms, redrawn),
+            };
+            window.push(live);
+        }
         self.window = window;
     }
 
@@ -475,14 +545,23 @@ impl Ledger {
         if only_unknown || (!redrawn && self.shows_history(cands)) {
             // A dialog over the conversation, or old content: nothing to commit or add.
             if only_unknown {
-                self.note_dialog(cands, time_ms);
+                let blocks: Vec<Block> = cands.iter().map(|c| c.block.clone()).collect();
+                self.skipped_dialog(&blocks, time_ms);
             }
             let rule = if only_unknown {
                 "skipped-dialog"
             } else {
                 "skipped-history"
             };
-            return self.skip_page(cut, cands, time_ms, rule);
+            self.skip_page(cut, cands, time_ms, rule);
+            if only_unknown {
+                // The store owns the dialog's blocks, the last skipped page keeps only the cut top
+                // the store does not see: one path, one gap each.
+                if let Some((blocks, _)) = &mut self.skipped_last {
+                    blocks.truncate(usize::from(cut.is_some()));
+                }
+            }
+            return;
         }
         self.jump(cut, cands, time_ms, redrawn, !redrawn);
     }
@@ -497,7 +576,6 @@ impl Ledger {
         unseen: bool,
     ) {
         self.commit_all();
-        self.flush_dialog();
         if unseen {
             self.counts.gaps_added += 1;
             self.push_gap(Gap::Plain(PlainGap::Unseen), time_ms);
