@@ -2,11 +2,6 @@
 name: reviewer-pair
 description: Lightweight pair reviewer for incremental stage review during implementation. Collaborative and curious, asks questions rather than filing formal findings.
 model: haiku
-tools:
-  - Read
-  - Grep
-  - Glob
-  - Bash
 disallowedTools:
   - Edit
   - Write
