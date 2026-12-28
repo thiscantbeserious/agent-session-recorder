@@ -135,12 +135,12 @@ fn an_earlier_version_gap_is_listed_at_the_turn_that_took_it() {
 fn an_item_after_the_recording_is_listed_as_left_out() {
     let lines = [
         typed("start the work", 1),
-        typed("a prompt after the end", 700),
+        typed("a prompt after the end", 1300),
     ];
     let r = check(&[user(2, 1000, "start the work")], &lines);
     let got = listed(&r, "missing-left-out/after-recording");
     assert_eq!(got.len(), 1, "{:?}", r.listed);
-    assert!(got[0].ends_with("[after seq 2, time 700.000]"), "{got:?}");
+    assert!(got[0].ends_with("[after seq 2, time 1300.000]"), "{got:?}");
 }
 
 #[test]
@@ -235,4 +235,41 @@ fn the_gate_diff_shows_a_drop_that_moved_to_another_page_time_and_not_a_shifted_
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.contains("risen 1 fallen 1"), "{said}");
     assert!(said.contains("RISEN") && said.contains("FALLEN"), "{said}");
+}
+
+#[test]
+fn the_gate_diff_prints_two_rows_of_one_key_as_two_lines_each_with_its_own_seq() {
+    let dir = std::env::temp_dir().join(format!("agr-gate-diff-rows-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (first, trial) = (dir.join("first.jsonl"), dir.join("trial.jsonl"));
+    std::fs::write(&first, row("bb", 9.0, 1)).unwrap();
+    // two rows with the same text and time at two seqs rise together
+    std::fs::write(
+        &trial,
+        [
+            row("bb", 9.0, 1),
+            row("aa", 1.0, 7219),
+            row("aa", 1.0, 7229),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let out = std::process::Command::new("python3")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["-I", "scripts/gate_listing.py", "diff"])
+        .args([&first, &trial])
+        .output();
+    let _ = std::fs::remove_dir_all(&dir);
+    let Ok(out) = out else { return }; // no python3 on this machine
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("risen 2 fallen 0"), "{said}");
+    assert!(
+        said.contains("seq 7219") && said.contains("seq 7229"),
+        "{said}"
+    );
+    assert_eq!(
+        said.lines().filter(|l| l.starts_with("RISEN")).count(),
+        2,
+        "{said}"
+    );
 }

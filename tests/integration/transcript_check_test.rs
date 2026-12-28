@@ -139,7 +139,7 @@ fn report_line_format() {
     let r = check(&entries, &lines);
     assert_eq!(
         r.line(),
-        "check: prompts 1/1 answers 1/1 tools 1/1 wrong 0 duplicates 0 stale-running 0 gaps collapsed=1 cut=0 unseen=0 unclassified=0 redrawn=0 redrawn-turns 0 wrong-flags 0 missing-flags 0 missing 0 erased-unsettled 0 overwritten-vanished 0 unverified 0 earlier-version-gaps 0 queued-preview-gaps 0 queued-preview-found 0 pre-start-unproven 0 answers-from-thinking 0 continued-repeat 0"
+        "check: prompts 1/1 answers 1/1 tools 1/1 wrong 0 duplicates 0 stale-running 0 gaps collapsed=1 cut=0 unseen=0 unclassified=0 redrawn=0 redrawn-turns 0 wrong-flags 0 missing-flags 0 missing 0 after-recording-unproven 0 stale-running-unproven 0 held-after-file-end 0 end-contradiction 0 erased-unsettled 0 overwritten-vanished 0 unverified 0 earlier-version-gaps 0 queued-preview-gaps 0 queued-preview-found 0 pre-start-unproven 0 answers-from-thinking 0 continued-repeat 0"
     );
 }
 

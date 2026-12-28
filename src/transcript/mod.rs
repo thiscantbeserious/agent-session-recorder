@@ -26,8 +26,8 @@ pub struct Converted {
     pub report: Report,
     /// Lines for the caller to show, the library never prints.
     pub notes: Vec<String>,
-    /// Wall clock of the recording start and end in milliseconds, from the header.
-    pub wall_clock: Option<(i64, i64)>,
+    /// Wall clock of the recording, from the header, `None` without a start time.
+    pub clock: Option<Clock>,
     /// Set when no entry is a turn: the entries are all gaps and the caller fails with this text
     /// after it has written them.
     pub no_turns: Option<String>,
@@ -37,15 +37,14 @@ pub struct Converted {
 impl Converted {
     /// Match the turns against the session transcript of the agent that was recorded.
     pub fn check(&self, transcript: &str) -> Result<CheckReport, String> {
-        let (start, end) = self
-            .wall_clock
+        let clock = self
+            .clock
             .ok_or("the recording header has no timestamp, --check needs it")?;
         let screen = self.report.screen_texts.join("\n");
         let mut report = self.agent.check(
             &self.entries,
             transcript,
-            start,
-            end,
+            &clock,
             &self.report.widths,
             &screen,
         )?;
@@ -87,11 +86,71 @@ fn version_notes(report: &Report, agent: &dyn Agent) -> Vec<String> {
     }
 }
 
-/// Wall clock of the recording start and end, from the header.
-fn wall_clock(file: &crate::AsciicastFile) -> Option<(i64, i64)> {
+/// The wall clock of a recording for `--check`: start and end in milliseconds, from the header,
+/// and whether the cast is clamped (silence removed), so its end lies before the real one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Clock {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub clamped: bool,
+    /// `end_ms` is the original length from agr's `agr_idle_removed` mark, so it is proven.
+    pub mark: bool,
+    /// When the cast file was last written, the upper end of a clamped cast.
+    pub file_end_ms: Option<i64>,
+}
+
+/// The cast is clamped (silence removed, PLAN TRUE END): its limit is the header
+/// `idle_time_limit`, else its largest interval, and at least two intervals equal a limit of at
+/// most 10 s. Feature casts carry no mark of the removal, the intervals are the evidence.
+pub fn is_clamped(file: &crate::AsciicastFile) -> bool {
+    let limit = file
+        .header
+        .idle_time_limit
+        .unwrap_or_else(|| file.events.iter().map(|e| e.time).fold(0.0, f64::max));
+    let at_limit = file
+        .events
+        .iter()
+        .filter(|e| (e.time - limit).abs() < 1e-9)
+        .count();
+    limit > 0.0 && limit <= 10.0 && at_limit >= 2
+}
+
+/// Wall clock of the recording start and end, from the header, with the time the file was last
+/// written (`file_end_ms`, read by the caller). agr's `agr_idle_removed` mark gives the seconds
+/// cut from the cast, so the original length is a proven end, unless a repair left its pairs
+/// unsure (`agr_idle_removed_repaired_at`).
+pub fn wall_clock(file: &crate::AsciicastFile, file_end_ms: Option<i64>) -> Option<Clock> {
     let start = file.header.timestamp? * 1000;
     let duration = file.header.duration.unwrap_or_else(|| file.duration());
-    Some((start, start + (duration * 1000.0) as i64))
+    let removed = idle_removed(file);
+    Some(Clock {
+        start_ms: start,
+        end_ms: start + ((duration + removed.unwrap_or(0.0)) * 1000.0) as i64,
+        clamped: removed.is_none() && is_clamped(file),
+        mark: removed.is_some(),
+        file_end_ms,
+    })
+}
+
+/// The seconds agr's mark says it cut, `None` without a whole, unrepaired mark.
+fn idle_removed(file: &crate::AsciicastFile) -> Option<f64> {
+    let extra = &file.header.extra;
+    if extra.contains_key("agr_idle_removed_repaired_at") {
+        return None;
+    }
+    extra
+        .get("agr_idle_removed")?
+        .as_array()?
+        .iter()
+        .map(|pair| pair.as_array()?.get(1)?.as_f64())
+        .sum()
+}
+
+/// When the file was last written, in milliseconds since the epoch: the cast cannot end later.
+fn file_end_ms(path: &Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_millis()).ok()
 }
 
 pub fn convert_report(path: &Path) -> Result<Converted> {
@@ -115,7 +174,7 @@ pub fn convert_report(path: &Path) -> Result<Converted> {
         entries,
         report,
         notes,
-        wall_clock: wall_clock(&file),
+        clock: wall_clock(&file, file_end_ms(path)),
         no_turns,
         agent,
     })

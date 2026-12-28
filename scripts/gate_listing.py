@@ -41,7 +41,8 @@ RULES = (
 )
 # count-only buckets: the `listed:` name -> the number it must equal on the check line
 BUCKETS = ('unverified', 'earlier-version-gaps', 'queued-preview-gaps', 'queued-preview-found',
-           'pre-start-unproven', 'continued-repeat', 'answers-from-thinking', 'held-before-session')
+           'pre-start-unproven', 'continued-repeat', 'answers-from-thinking', 'held-before-session',
+           'after-recording-unproven', 'stale-running-unproven', 'held-after-file-end', 'end-contradiction')
 EXCLUDED = ('never-drawn', 'group-run', 'after-recording', 'counted-proven-on-screen')
 COLUMNS = ('wrong', 'duplicates', 'stale-running', 'wrong-flags', 'missing-flags', 'missing') + BUCKETS \
     + tuple('missing-left-out/' + k for k in EXCLUDED)
@@ -503,9 +504,9 @@ def verify(results):
 
 
 def key(x):
-    """The gate key of a row, the position (seq, ties) is not part of it."""
+    """The gate key of a row, the position (seq, ties) is not part of it. The block id is part of it where the row has one."""
     ms = None if x.get('time') is None else round(x['time'] * 1000)
-    return (x.get('rec'), x['source'], x['rule'], x['column'], x['digest'], ms)
+    return (x.get('rec'), x['source'], x['rule'], x['column'], x['digest'], ms, x.get('block'))
 
 
 def diff(old, new):
@@ -515,6 +516,31 @@ def diff(old, new):
     heads = {key(x): x for x in old + new}
     out = lambda delta: [(k, n, heads[k]) for k, n in sorted(delta.items(), key=lambda kv: tuple(map(str, kv[0])))]
     return out(b - a), out(a - b)
+
+
+def diff_lines(old, new):
+    """The printable lines of a diff: (lines, risen total, fallen total). One line per ROW of a key that rose (the rows of the
+    new side) or fell (the rows of the old side), each with its own seq, never two rows of one side as one line. A key with a
+    count above 1 or more rows than its delta is tagged `xN of M` and lists every row, so the reader sees which seq it is."""
+    risen, fallen = diff(old, new)
+    by_old, by_new = collections.defaultdict(list), collections.defaultdict(list)
+    for x in old:
+        by_old[key(x)].append(x)
+    for x in new:
+        by_new[key(x)].append(x)
+    num = lambda x: tuple(x['seqs']) if isinstance(x.get('seqs'), list) else (x.get('seq') if x.get('seq') is not None else -1,)   # seq as a number, never as text
+    lines = []
+    for tag, delta, side, other in (('RISEN', risen, by_new, by_old), ('FALLEN', fallen, by_old, by_new)):
+        for k, n, _ in delta:
+            rows = sorted(side[k], key=num)
+            # a key that exists on both sides (a partial rise or fall) also names the seqs of the other side, so the reader sees which row is new
+            also = 'other side seq ' + str([x.get('seqs') or x.get('seq') for x in sorted(other[k], key=num)]) if other.get(k) else ''
+            for x in rows:
+                lines.append(' '.join(str(p) for p in (tag, f'x{n}' if len(rows) == 1 else f'x{n} of {len(rows)}', k[0], x['source'], x['column'],
+                                                        x['digest'], 'time', x.get('time'), 'seq', x.get('seqs') or x.get('seq'),
+                                                        'block ' + str(x['block']) if x.get('block') is not None else '', also,
+                                                        'tie' if x.get('tie') else '', x.get('head')) if p != ''))
+    return lines, sum(n for _, n, _ in risen), sum(n for _, n, _ in fallen)
 
 
 def ties(results):
@@ -843,6 +869,18 @@ def self_test():
     assert void_results([dict(line='check: wrong 0')] * 2, expect=2) is None
     assert void_diff([], [mk('a', 1000)]) and void_diff([mk('a', 1000)], []) and void_diff([], [])
     assert void_diff([mk('a', 1000)], [mk('a', 1000)]) is None
+    # the diff prints every row with its own seq: two rows of one key (same text and time, seq 7219 and 7229) are two lines, the totals stay
+    two = [dict(rec='r', source='check', rule='x', column='duplicates', digest='aa', time=1.0, seq=q, head='h') for q in (7219, 7229)]
+    lines, up, down = diff_lines([], two)
+    assert (up, down, len(lines)) == (2, 0, 2) and 'seq 7219' in lines[0] and 'seq 7229' in lines[1], lines
+    lines, up, down = diff_lines(two, two[:1] + [dict(two[1], seq=7300)])   # a shifted seq is no rise and no fall
+    assert (up, down, lines) == (0, 0, []), lines
+    # a partial rise (1 old row, 2 new rows of one key) names the seqs of both sides, and seqs sort as numbers (999 before 1000)
+    lines, up, down = diff_lines(two[:1], two + [dict(two[0], seq=999)])
+    assert (up, down) == (2, 0) and len(lines) == 3 and all('other side seq [7219]' in l for l in lines), lines
+    assert [l.split(' seq ')[1].split(' ')[0] for l in lines] == ['999', '7219', '7229'], lines
+    blk = [dict(two[0], block=1), dict(two[0], block=2)]
+    assert diff_lines([blk[0]], [blk[1]])[1:] == (1, 1), 'the block id is part of the key'
     print('gate_listing self-test ok')
 
 
@@ -852,11 +890,9 @@ if __name__ == '__main__':
         old, new = read(sys.argv[2]), read(sys.argv[3])
         if void_diff(old, new):
             print(void_diff(old, new), file=sys.stderr); sys.exit(3)
-        risen, fallen = diff(old, new)
-        for tag, rows in (('RISEN', risen), ('FALLEN', fallen)):
-            for k, n, x in rows:
-                print(tag, f'x{n}', k[0], x['source'], x['column'], x['digest'], 'time', x.get('time'),
-                      'seq', x.get('seqs') or x.get('seq'), 'tie' if x.get('tie') else '', x.get('head'))
-        print(f'risen {sum(n for _, n, _ in risen)} fallen {sum(n for _, n, _ in fallen)}')
+        lines, up, down = diff_lines(old, new)
+        for l in lines:
+            print(l)
+        print(f'risen {up} fallen {down}')
     else:
         self_test()

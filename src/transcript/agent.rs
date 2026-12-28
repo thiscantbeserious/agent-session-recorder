@@ -27,15 +27,14 @@ pub trait Agent: Sync {
     /// The program a recording of this agent was started with, as in `claude`.
     fn program(&self) -> &'static str;
 
-    /// Match the turns against the agent's own session transcript (`--check`, ADR 8). `start_ms`
-    /// and `end_ms` are the wall clock of the recording, `widths` the terminal widths it had,
-    /// `screen` every distinct row it drew.
+    /// Match the turns against the agent's own session transcript (`--check`, ADR 8). `clock` is
+    /// the wall clock of the recording, `widths` the terminal widths it had, `screen` every
+    /// distinct row it drew.
     fn check(
         &self,
         entries: &[super::Entry],
         transcript: &str,
-        start_ms: i64,
-        end_ms: i64,
+        clock: &super::Clock,
         widths: &[usize],
         screen: &str,
     ) -> Result<super::CheckReport, String>;

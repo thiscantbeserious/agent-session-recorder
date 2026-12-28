@@ -22,6 +22,19 @@ pub struct CheckReport {
     /// Pre-start items the screen does not prove were drawn: not missing, counted on their own
     /// (ADR 8, exclusions).
     pub pre_start_unproven: u64,
+    /// Items stamped past the lower end of a clamped recording, whose real end is unknown: not
+    /// left out, counted on their own against the finish line (PLAN TRUE END).
+    pub after_recording_unproven: u64,
+    /// Running rows whose call's result lies past the lower end of a clamped recording: maybe
+    /// still running at the real end, counted on their own against the finish line.
+    pub stale_running_unproven: u64,
+    /// Holds of an item stamped more than 600 s past the upper end: impossible, left out of the
+    /// lower end and listed, a credit without proof against the finish line (PLAN TRUE END).
+    pub held_after_file_end: u64,
+    /// 1 when the lower end lies above the upper end: the stretch between is unproven, listed.
+    pub end_contradiction: u64,
+    /// The recording end the check used and what set it, for whoever reads the report.
+    pub end_note: Option<String>,
     /// Items the missing rule left out, per reason (never-drawn, group-run, after-recording), and
     /// the pre-start items it counted because the screen proves them (counted-proven-on-screen).
     pub missing_excluded: BTreeMap<&'static str, u64>,
@@ -68,6 +81,9 @@ impl CheckReport {
             + self.wrong_flags
             + self.missing_flags
             + self.missing
+            + self.after_recording_unproven
+            + self.stale_running_unproven
+            + self.held_after_file_end
             == 0
     }
 
@@ -75,11 +91,13 @@ impl CheckReport {
     pub fn line(&self) -> String {
         let gap = |name: &str| self.gaps.get(name).copied().unwrap_or(0);
         format!(
-            "check: prompts {}/{} answers {}/{} tools {}/{} wrong {} duplicates {} stale-running {} gaps collapsed={} cut={} unseen={} unclassified={} redrawn={} redrawn-turns {} wrong-flags {} missing-flags {} missing {} erased-unsettled {} overwritten-vanished {} unverified {} earlier-version-gaps {} queued-preview-gaps {} queued-preview-found {} pre-start-unproven {} answers-from-thinking {} continued-repeat {}",
+            "check: prompts {}/{} answers {}/{} tools {}/{} wrong {} duplicates {} stale-running {} gaps collapsed={} cut={} unseen={} unclassified={} redrawn={} redrawn-turns {} wrong-flags {} missing-flags {} missing {} after-recording-unproven {} stale-running-unproven {} held-after-file-end {} end-contradiction {} erased-unsettled {} overwritten-vanished {} unverified {} earlier-version-gaps {} queued-preview-gaps {} queued-preview-found {} pre-start-unproven {} answers-from-thinking {} continued-repeat {}",
             self.prompts.0, self.prompts.1, self.answers.0, self.answers.1, self.tools.0, self.tools.1,
             self.wrong, self.duplicates, self.stale_running,
             gap("collapsed"), gap("cut"), gap("unseen"), gap("unclassified"), gap("redrawn"),
             self.redrawn_matched, self.wrong_flags, self.missing_flags, self.missing,
+            self.after_recording_unproven, self.stale_running_unproven,
+            self.held_after_file_end, self.end_contradiction,
             self.erased_unsettled, self.overwritten_vanished, self.unverified,
             self.earlier_version_gaps, self.queued_preview_gaps, self.queued_preview_found,
             self.pre_start_unproven, self.answers_from_thinking, self.continued_repeat

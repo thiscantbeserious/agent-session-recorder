@@ -1,6 +1,6 @@
 //! `--check`: every emitted turn is matched against a Claude Code transcript (ADR 8).
 
-use super::check_missing::{fates, missing, Fate, Screen, Span};
+use super::check_missing::{fates, missing, recording_end, End, Fate, Screen, Span};
 use super::check_plan::plan;
 use super::check_repeat::{repeats, Repeat};
 use super::check_tool::{
@@ -113,6 +113,17 @@ struct Matcher<'a> {
     results: HashMap<&'a str, i64>,
     start_ms: i64,
     end_ms: i64,
+    /// The cast is clamped: `end_ms` lies before the real end (PLAN TRUE END).
+    clamped: bool,
+    /// `end_ms` is the original length from agr's mark.
+    mark: bool,
+    /// When the cast file was last written, the upper end of a clamped cast.
+    file_end_ms: Option<i64>,
+    /// Wall time of the last output row, header start plus its cast time.
+    last_ms: i64,
+    /// Running rows whose call's results may lie past the recording end, with the earliest
+    /// result: judged against the recording end once every turn is paired.
+    late_running: Vec<(Entry, i64)>,
     cursor: usize,
     turn_paired: HashSet<usize>,
     /// The runs a group row was paired in, all their folded calls must end up in some row.
@@ -512,13 +523,114 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    /// A tool turn still running although the transcript holds its result before the end.
+    /// A tool turn still running although the transcript holds its result before the end. A
+    /// result that may lie past the end waits for the recording end (`judge_late_running`).
     fn stale(&mut self, entry: &Entry, used: &[usize], cut_follows: bool) {
-        let done = |i: &usize| matches!(&self.items[*i], Item::ToolUse { id, .. } if self.results.get(id.as_str()).is_some_and(|ts| *ts < self.end_ms));
-        if entry.is_running() && !cut_follows && used.iter().any(done) {
+        if !entry.is_running() || cut_follows {
+            return;
+        }
+        let results: Vec<i64> = used
+            .iter()
+            .filter_map(|i| match &self.items[*i] {
+                Item::ToolUse { id, .. } => self.results.get(id.as_str()).copied(),
+                _ => None,
+            })
+            .collect();
+        // Before the header end, and on a clamped cast not past the file time: inside for sure.
+        let inside = |ts: &i64| {
+            *ts < self.end_ms && (!self.clamped || self.file_end_ms.is_none_or(|u| *ts <= u))
+        };
+        if results.iter().any(inside) {
             self.report.stale_running += 1;
             self.problem("stale running", entry);
+        } else if let Some(first) = results.iter().min() {
+            self.late_running.push((entry.clone(), *first));
         }
+    }
+
+    /// The running rows `stale` left for the recording end: a result inside it makes the row
+    /// stale, one that may lie past it is counted on its own against the finish line, one proven
+    /// after it is right to run.
+    fn judge_late_running(&mut self) {
+        let end = self.end().0;
+        for (entry, result) in std::mem::take(&mut self.late_running) {
+            match end.after(result) {
+                None => {
+                    self.report.stale_running += 1;
+                    self.problem("stale running", &entry);
+                }
+                Some(false) => {
+                    self.report.stale_running_unproven += 1;
+                    self.list_entry("stale-running-unproven", &entry);
+                }
+                Some(true) => {}
+            }
+        }
+    }
+
+    /// The recording end (`recording_end`) from the turn holds, and the item and seq of the hold
+    /// that set it.
+    fn end(&self) -> (End, Option<(usize, u64)>) {
+        let mut holds: Vec<(usize, i64, i64, u64)> = self
+            .turn_paired
+            .iter()
+            .filter_map(|&at| {
+                self.placed
+                    .get(&at)
+                    .map(|&(seq, t)| (at, ts_of(&self.items[at]), self.start_ms + t as i64, seq))
+            })
+            .collect();
+        holds.sort_unstable();
+        let pairs: Vec<(i64, i64)> = holds.iter().map(|h| (h.1, h.2)).collect();
+        let (end, by) = recording_end(
+            self.end_ms,
+            self.clamped,
+            self.file_end_ms,
+            &pairs,
+            self.last_ms,
+        );
+        (end, by.map(|i| (holds[i].0, holds[i].3)))
+    }
+
+    /// The line that names the recording end, its source and what set it, and the listing of
+    /// what contradicts it: holds past the floor of the upper end, a lower end above the upper.
+    fn end_note(&mut self) {
+        let (end, by) = self.end();
+        let s = |ms: i64| (ms - self.start_ms) as f64 / 1000.0;
+        for (&at, &(seq, _)) in &self.placed {
+            let stamp = ts_of(&self.items[at]);
+            let held = self.turn_paired.contains(&at) || self.gap_paired.contains(&at);
+            if let (true, true, Some(upper)) = (held, end.past_floor(stamp), end.upper) {
+                self.report.held_after_file_end += 1;
+                self.report.listed.push(format!(
+                    "listed: held-after-file-end: item {at} held at seq {seq}, margin {:.3} s",
+                    (stamp - upper) as f64 / 1000.0
+                ));
+            }
+        }
+        if let Some(upper) = end.upper.filter(|u| *u < end.lower) {
+            self.report.end_contradiction = 1;
+            self.report.listed.push(format!(
+                "listed: end-contradiction: lower {:.3} s above upper {:.3} s",
+                s(end.lower),
+                s(upper)
+            ));
+        }
+        self.report.end_note = Some(if end.proven {
+            let source = if self.mark { "mark" } else { "span" };
+            format!("recording end: {source} {:.3} s, proven", s(end.lower))
+        } else {
+            let by = by.map_or("the header".to_string(), |(at, seq)| {
+                format!("item {at} held at seq {seq}")
+            });
+            let upper = end
+                .upper
+                .map_or("none".to_string(), |u| format!("mtime {:.3} s", s(u)));
+            format!(
+                "recording end: clamped, lower {:.3} s, set by {by}, upper {upper}, unproven",
+                s(end.lower)
+            )
+        });
     }
 
     /// A running row that is a label only (decision 51): unverified when an unclaimed `Bash` call
@@ -886,7 +998,7 @@ impl<'a> Matcher<'a> {
     fn span(&self) -> Span<'_> {
         Span {
             start_ms: self.start_ms,
-            end_ms: self.end_ms,
+            end: self.end().0,
             screen: &self.screen,
         }
     }
@@ -900,6 +1012,7 @@ impl<'a> Matcher<'a> {
         self.report.listed.extend(found.listed);
         self.report.missing_excluded = found.excluded;
         self.report.pre_start_unproven = found.unproven;
+        self.report.after_recording_unproven = found.after_unproven;
     }
 
     /// For the loss gauge: one JSON line per prompt, answer part, call, notice and thinking block, whether a turn, a gap
@@ -1006,6 +1119,24 @@ pub fn check_against_full(
     widths: &[usize],
     screen: &str,
 ) -> Result<CheckReport, String> {
+    let clock = crate::transcript::Clock {
+        start_ms,
+        end_ms,
+        ..Default::default()
+    };
+    check_against_clock(entries, jsonl, &clock, widths, screen)
+}
+
+/// The same, with the clock of the recording (`Clock`): on a clamped cast the recording end is
+/// only known from below (PLAN TRUE END).
+pub fn check_against_clock(
+    entries: &[Entry],
+    jsonl: &str,
+    clock: &crate::transcript::Clock,
+    widths: &[usize],
+    screen: &str,
+) -> Result<CheckReport, String> {
+    let (start_ms, end_ms) = (clock.start_ms, clock.end_ms);
     let read = read_with_sessions(jsonl);
     let items = read.items;
     if items.is_empty() {
@@ -1028,6 +1159,11 @@ pub fn check_against_full(
         results,
         start_ms,
         end_ms,
+        clamped: clock.clamped,
+        mark: clock.mark,
+        file_end_ms: clock.file_end_ms,
+        last_ms: start_ms + entries.iter().map(Entry::time_ms).max().unwrap_or(0) as i64,
+        late_running: Vec::new(),
         cursor: 0,
         turn_paired: HashSet::new(),
         group_runs: HashSet::new(),
@@ -1103,6 +1239,8 @@ pub fn check_against_full(
     m.uncovered_runs();
     m.previews_found();
     m.judge_age_doubts();
+    m.judge_late_running();
+    m.end_note();
     m.missing();
     if m.resume_pending {
         m.report.wrong += 1;

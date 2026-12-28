@@ -17,7 +17,7 @@ mod transcript;
 
 pub use crate::transcript::CheckReport;
 pub use account::check_accounting;
-pub use check::{check_against, check_against_full};
+pub use check::{check_against, check_against_clock, check_against_full};
 pub use markers::CHROME_RULES;
 pub use parse::{above_footer, parse_accounted, parse_page_accounted};
 
@@ -45,12 +45,11 @@ impl Agent for Claude {
         &self,
         entries: &[crate::transcript::Entry],
         transcript: &str,
-        start_ms: i64,
-        end_ms: i64,
+        clock: &crate::transcript::Clock,
         widths: &[usize],
         screen: &str,
     ) -> Result<crate::transcript::CheckReport, String> {
-        check_against_full(entries, transcript, start_ms, end_ms, widths, screen)
+        check_against_clock(entries, transcript, clock, widths, screen)
     }
 
     fn parse(&self, rows: &[Row]) -> Result<Parsed, String> {

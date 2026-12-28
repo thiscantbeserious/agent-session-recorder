@@ -188,6 +188,8 @@ mod transcript_check_test;
 mod transcript_check_session_test;
 #[path = "integration/transcript_check_thinking_test.rs"]
 mod transcript_check_thinking_test;
+#[path = "integration/transcript_check_true_end_test.rs"]
+mod transcript_check_true_end_test;
 
 #[path = "integration/transcript_thinking_summary_test.rs"]
 mod transcript_thinking_summary_test;

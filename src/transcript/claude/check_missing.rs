@@ -12,13 +12,88 @@ pub(super) struct Found {
     pub listed: Vec<String>,
     /// Pre-start items the screen does not prove were drawn: not in `lines`, counted on their own.
     pub unproven: u64,
+    /// Items past the lower end of a clamped recording, counted on their own.
+    pub after_unproven: u64,
 }
 
 /// What the check knows about the recording for the rule.
 pub(super) struct Span<'a> {
     pub start_ms: i64,
-    pub end_ms: i64,
+    pub end: End,
     pub screen: &'a Screen,
+}
+
+/// The stamp lag past the upper end (`AFTER_END_FLOOR_S`, 600 s): a stamp is proven after the
+/// recording only this far past it, a hold this far past it is impossible (PLAN TRUE END ONE STEP).
+pub(super) const AFTER_END_FLOOR_MS: i64 = 600_000;
+
+/// The recording end the check uses. `lower` is the end as far as it is known: the header end,
+/// or on a clamped cast the latest held stamp carried to the last row. `upper` is the end it
+/// cannot lie past: the header end, or on a clamped cast the time the file was last written,
+/// `None` when unknown. `proven` is true when both are the one exact end (header or agr mark).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct End {
+    pub lower: i64,
+    pub upper: Option<i64>,
+    pub proven: bool,
+}
+
+impl End {
+    /// A stamp more than the floor past the upper end: after the recording, proven.
+    pub(super) fn past_floor(&self, when: i64) -> bool {
+        self.upper.is_some_and(|u| when > u + AFTER_END_FLOOR_MS)
+    }
+
+    /// Where a stamp lies: `None` inside the recording, `Some(true)` proven after it,
+    /// `Some(false)` past one end but not proven after (the band up to the floor, and on an end
+    /// contradiction the stretch between the upper and the lower end).
+    pub(super) fn after(&self, when: i64) -> Option<bool> {
+        let inside = when <= self.lower && self.upper.is_none_or(|u| when <= u);
+        (!inside).then(|| when > self.lower && self.past_floor(when))
+    }
+}
+
+/// The one recording end of the check (PLAN TRUE END). `end_ms` is the header start plus the
+/// cast length. On a clamped cast that length lacks the removed silences, so the lower end is the
+/// largest stamp of a held item plus the cast time from its holder to the last row (cast time
+/// only loses time), never below `end_ms`, and the upper end is `file_end_ms`. A hold stamped
+/// past the floor of the upper end is impossible and left out. `holds` gives per held item its
+/// stamp and its holder's wall time, the last row is `last_ms`. Returns the end and the hold that
+/// set it (its index in `holds`), `None` when `end_ms` stands.
+pub(super) fn recording_end(
+    end_ms: i64,
+    clamped: bool,
+    file_end_ms: Option<i64>,
+    holds: &[(i64, i64)],
+    last_ms: i64,
+) -> (End, Option<usize>) {
+    if !clamped {
+        let end = End {
+            lower: end_ms,
+            upper: Some(end_ms),
+            proven: true,
+        };
+        return (end, None);
+    }
+    let mut end = End {
+        lower: end_ms,
+        upper: file_end_ms,
+        proven: false,
+    };
+    let best = holds
+        .iter()
+        .enumerate()
+        .filter(|(_, &(stamp, _))| !end.past_floor(stamp))
+        .map(|(i, &(stamp, drawn))| (stamp + (last_ms - drawn).max(0), i))
+        .max();
+    let by = match best {
+        Some((b, i)) if b > end_ms => {
+            end.lower = b;
+            Some(i)
+        }
+        _ => None,
+    };
+    (end, by)
 }
 
 /// Every distinct row the cast drew, read once in the forms the rule searches.
@@ -77,6 +152,9 @@ pub(super) enum Fate {
     GroupRun,
     /// Excluded: stamped after the recording end.
     AfterRecording,
+    /// Stamped past the lower end of a clamped recording, whose real end is unknown: counted on
+    /// its own, against the finish line (PLAN TRUE END).
+    AfterRecordingUnproven,
     /// From before the recording start and the screen does not prove it was drawn: not missing,
     /// counted as pre-start unproven.
     PreStartUnproven,
@@ -94,6 +172,7 @@ impl Fate {
             Fate::NeverDrawn => "never_drawn",
             Fate::GroupRun => "folded",
             Fate::AfterRecording => "after_recording",
+            Fate::AfterRecordingUnproven => "after_recording_unproven",
             Fate::PreStartUnproven => "before_recording_unproven",
             Fate::SharedHead { .. } => "missing_one_of_shared_head",
         }
@@ -152,8 +231,12 @@ fn fate(
     let when = ts_of(item);
     Some(if folded.contains(&at) {
         Fate::GroupRun
-    } else if when > span.end_ms {
-        Fate::AfterRecording
+    } else if let Some(proven) = span.end.after(when) {
+        if proven {
+            Fate::AfterRecording
+        } else {
+            Fate::AfterRecordingUnproven
+        }
     } else if when >= span.start_ms {
         Fate::Missing { pre_start: false }
     } else if on_screen(item, span.screen) {
@@ -178,6 +261,7 @@ pub(super) fn missing(
         excluded: BTreeMap::new(),
         listed: Vec::new(),
         unproven: 0,
+        after_unproven: 0,
     };
     for (at, (item, fate)) in items
         .iter()
@@ -208,6 +292,16 @@ pub(super) fn missing(
                 found.listed.push(
                     format!("listed: pre-start-unproven: {}", &line["missing: ".len()..])
                         + &format!(" {}", pos(at)),
+                );
+                continue;
+            }
+            Some(Fate::AfterRecordingUnproven) => {
+                found.after_unproven += 1;
+                found.listed.push(
+                    format!(
+                        "listed: after-recording-unproven: {}",
+                        &line["missing: ".len()..]
+                    ) + &format!(" {}", pos(at)),
                 );
                 continue;
             }
