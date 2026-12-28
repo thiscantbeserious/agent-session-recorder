@@ -46,17 +46,29 @@ impl Ledger {
     /// top to bottom, go to the store (see the module doc). Texts are compared by `identity`, the
     /// counter of a running tool row left out, so a ticking neighbour is the same key.
     pub fn skipped_page(&mut self, blocks: &[Block], time_ms: u64) {
+        self.stored_page(blocks, &vec![false; blocks.len()], time_ms);
+    }
+
+    /// A page the ledger does not place, as it shows its blocks: `skip[i]` blocks are neighbours
+    /// of their page and only not stored (the strip's rows on the placed page). The keys of the
+    /// stored blocks are built from the page as shown, so a skipped block never shifts them.
+    fn stored_page(&mut self, blocks: &[Block], skip: &[bool], time_ms: u64) {
         self.now_ms = self.now_ms.max(time_ms);
-        self.store(blocks, time_ms, None);
+        self.store(blocks, skip, time_ms, None);
     }
 
     /// A dialog page over the conversation (only unknown blocks): stored like `skipped_page`,
     /// keyed by its episode too.
     pub(super) fn skipped_dialog(&mut self, blocks: &[Block], time_ms: u64) {
-        self.store(blocks, time_ms, Some(self.placed_pages));
+        self.store(
+            blocks,
+            &vec![false; blocks.len()],
+            time_ms,
+            Some(self.placed_pages),
+        );
     }
 
-    fn store(&mut self, blocks: &[Block], time_ms: u64, episode: Option<u64>) {
+    fn store(&mut self, blocks: &[Block], skip: &[bool], time_ms: u64, episode: Option<u64>) {
         let norms: Vec<String> = blocks.iter().map(identity).collect();
         // The rows of a dialog or a pager are no conversation blocks, their neighbours say
         // nothing: such a page is keyed by its texts alone.
@@ -67,25 +79,30 @@ impl Ledger {
             .rev()
             .map(|l| identity(&l.block))
             .collect();
+        // A block skipped as a neighbour is not stored, the page is still the page as shown.
         let alone = blocks.iter().all(|b| b.kind == BlockKind::Unknown);
-        let keys: Vec<StoreKey> = (0..norms.len())
+        let keys: Vec<Option<StoreKey>> = (0..norms.len())
             .map(|i| {
+                if skip.get(i).copied().unwrap_or(false) {
+                    return None;
+                }
                 if alone {
-                    return ((None, norms[i].clone(), None), episode);
+                    return Some(((None, norms[i].clone(), None), episode));
                 }
                 let around = (
                     i.checked_sub(1).map(|a| norms[a].clone()),
                     norms[i].clone(),
                     norms.get(i + 1).cloned(),
                 );
-                (around, episode)
+                Some((around, episode))
             })
             .collect();
         let mut copies: HashMap<&StoreKey, usize> = HashMap::new();
-        for key in &keys {
+        for key in keys.iter().flatten() {
             *copies.entry(key).or_default() += 1;
         }
         for (i, key) in keys.iter().enumerate() {
+            let Some(key) = key else { continue };
             let count = copies[key];
             match self.overlay_keys.get(key) {
                 Some(&at) => self.overlay[at].count = self.overlay[at].count.max(count),
@@ -198,11 +215,7 @@ impl Ledger {
         let sn: Vec<String> = strip.blocks.iter().map(identity).collect();
         let placed = place_of(&sn, &strip.known, known.index);
         let Some(d) = placed else {
-            let unknown: Vec<Block> = (0..sn.len())
-                .filter(|&j| !strip.known[j])
-                .map(|j| strip.blocks[j].clone())
-                .collect();
-            self.skipped_page(&unknown, strip.time_ms);
+            self.stored_page(&strip.blocks, &strip.known, strip.time_ms);
             return;
         };
         // The ledger blocks around the place, in order, against the strip's blocks: the blocks of

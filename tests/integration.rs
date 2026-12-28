@@ -154,8 +154,11 @@ mod transcript_overlay_drop_test;
 mod transcript_overlay_scroll_test;
 #[path = "integration/transcript_overlay_store_test.rs"]
 mod transcript_overlay_store_test;
+
 #[path = "integration/transcript_skipped_strip_test.rs"]
 mod transcript_skipped_strip_test;
+#[path = "integration/transcript_store_key_test.rs"]
+mod transcript_store_key_test;
 
 #[path = "integration/transcript_inline_sticky_test.rs"]
 mod transcript_inline_sticky_test;
@@ -181,6 +184,8 @@ mod transcript_check_command_test;
 #[path = "integration/transcript_check_test.rs"]
 mod transcript_check_test;
 
+#[path = "integration/transcript_check_session_test.rs"]
+mod transcript_check_session_test;
 #[path = "integration/transcript_check_thinking_test.rs"]
 mod transcript_check_thinking_test;
 

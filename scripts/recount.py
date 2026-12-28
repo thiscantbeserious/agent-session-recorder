@@ -162,7 +162,10 @@ def run_one(agr, name, paired, loss=False, coverage=False, proof=((), None)):
             except OSError as e:
                 raise gate_listing.CutError(f'{name}: no output to derive the cut from ({e})')
             b = gate_listing.boundary_of(name)
-            cut_info = dict(cut_seq=seq, cut_time=time_, cut_proof=dict(role=b['role'], digest=b['digest'], time=anchor, seq=seq, span=proof[1][0][0][0] - proof[1][1], header=header))   # span: first typed prompt stamp minus earliest stamp
+            turns = gate_listing.read_turns(out_path)
+            rows_before = collections.Counter(t.get('role') for t in turns if t.get('time') is not None and t['time'] < time_)   # by time alone
+            cut_info = dict(cut_seq=seq, cut_time=time_, rows_before_cut=dict(rows_before), cut_proof=dict(role=b['role'], digest=b['digest'], time=anchor, seq=seq, span=proof[1][0][0][0] - proof[1][1], header=header))   # span: first typed prompt stamp minus earliest stamp
+            cut_info['session_start'], cut_info['session_start_diff'] = gate_listing.session_start(name, out.splitlines(), time_)   # P1d: the check filters on this start
         if loss:
             if timed_out:
                 skipped = 'timeout'
@@ -177,6 +180,8 @@ def run_one(agr, name, paired, loss=False, coverage=False, proof=((), None)):
                         drops = gate_listing.read_drops(drops_path)
                         silent = silent_loss(unshown_path, out_path, gauge_rows, drops, gate_listing.read_whole(drops_path))
                         gauge_rows += gate_listing.ledger_rows(name, drops_path, gate_listing.timeline(out_path))
+                        if cut:   # P1c: the credits of a cut recording are checked against the cut, digest only, no text kept
+                            cut_info['coverage'] = gate_listing.read_coverage(cover_path, gate_listing.timeline(out_path))
                 except OSError:
                     skipped = 'unreadable'
                 except ValueError:
@@ -190,7 +195,8 @@ def run_one(agr, name, paired, loss=False, coverage=False, proof=((), None)):
         name=name, chain=files, secs=round(time.time() - t0, 1),
         line=next((l for l in lines if l.startswith('check:')), out[:150]),
         lossy=[l for l in lines if l.startswith(('rows not kept:', 'replaced rows by fate:', 'missing left out:'))],
-        problems=[l for l in lines if not l.startswith(('check:', 'rows not kept:', 'replaced rows by fate:', 'missing left out:')) and not gate_listing.is_listing_line(l) and 'versions:' not in l[:12]],
+        problems=[l for l in lines if not l.startswith(('check:', 'rows not kept:', 'replaced rows by fate:', 'missing left out:')) and not gate_listing.is_listing_line(l) and not gate_listing.is_session_line(l) and 'versions:' not in l[:12]],
+        sessions=[l for l in lines if gate_listing.is_session_line(l)],
         listing=gate_listing.check_rows(name, lines) + [dict(x, rec=name) for x in gauge_rows],
         **cut_info,
     )
@@ -211,8 +217,12 @@ def classes(results):
 
 
 def totals(results):
-    num = lambda r, k: int(m[1]) if (m := re.search(k + r' (\d+)', r['line'])) else 0
-    return {k: sum(num(r, k) for r in results) for k in ('wrong', 'duplicates', 'missing')}
+    num = lambda r, k: int(m[1]) if (m := re.search(r'(?<![\w-])' + k + r' (\d+)', r['line'])) else 0
+    # held-before-session: credits held before their session (P1c), beside missing, not 0 is not finished.
+    # unchecked-kind-before-session: an upper bound of credited kinds outside the coverage dump held before the cut.
+    out = {k: sum(num(r, k) for r in results) for k in ('wrong', 'duplicates', 'missing', 'held-before-session')}
+    unchecked = sum(v for r in results for v in (r.get('unchecked') or {}).values() if v)   # printed only when a cut recording bounds above 0
+    return dict(out, **{'unchecked-kind-before-session': unchecked}) if unchecked else out
 
 
 def fate_totals(results):
@@ -253,6 +263,13 @@ def _nice_selftest():
     # a gate run without --expect is a usage error (exit 2), never a pass on whatever was counted
     r = subprocess.run([sys.executable, '-I', os.path.abspath(__file__), '/bin/false', '--pairs', '/dev/null'], capture_output=True, text=True)
     assert r.returncode == 2 and '--expect' in r.stderr, (r.returncode, r.stderr[-200:])
+    # the credits held before their session are summed beside missing, a finish line with them above 0 is not reached
+    got = totals([dict(line='check: wrong 0 duplicates 0 missing 2 held-before-session 3'), dict(line='check: wrong 1 duplicates 0 missing 0')])
+    assert got == {'wrong': 1, 'duplicates': 0, 'missing': 2, 'held-before-session': 3}, got
+    got = totals([dict(line='check: wrong 0 duplicates 0 missing 0', unchecked={'thinking': None, 'notice': 3, 'result': None}), dict(line='check: wrong 0')])
+    assert got['unchecked-kind-before-session'] == 3, got   # an upper bound, it counts against the finish line
+    got = totals([dict(line='check: wrong 0 duplicates 0 x-missing 5 missing 1')])   # a counter ending in another's name is not summed into it
+    assert got['missing'] == 1, got
     # a cast header without a start time gives no start, never 0: the Q17 cut then fails loud instead of taking one place alone
     import tempfile
     with tempfile.TemporaryDirectory() as d:
@@ -310,7 +327,10 @@ def main():
     for r in results:
         if r.get('cut_seq') is not None:
             print(f'cut seq {r["cut_seq"]} cut time {r["cut_time"]:.3f} anchor seq {r["cut_proof"]["seq"]} anchor time {r["cut_proof"]["time"]}: '
-                  f'{r.get("cut", 0)} check rows cut (no transcript, gauge rows are never cut): {r["name"]}', file=sys.stderr)
+                  f'{r.get("cut", 0)} check rows cut (no transcript, gauge rows are never cut), check session start {r["session_start"]:.3f} '
+                  f'({r["session_start_diff"]:+.3f} s from the cut): {r["name"]}', file=sys.stderr)
+            print(f'unchecked kinds held before the cut (upper bounds, cause group unchecked-kind-before-session): '
+                  + ', '.join(f'{k} ' + ('n/a (in no count)' if v is None else f'at most {v}') for k, v in r.get('unchecked', {}).items()) + f': {r["name"]}', file=sys.stderr)
     json.dump(results, open(a.out, 'w'), indent=1)
     gate_listing.write(results, os.path.splitext(a.out)[0] + '.listing.jsonl')
     new = classes(results)
@@ -318,7 +338,7 @@ def main():
     print(f'{"class":32} {"now":>6}' + (f' {"before":>7}' if old else ''))
     for k in sorted(new.keys() | (old.keys() if old else set()), key=lambda k: (-new[k], k)):   # ties by name, so every .out is reproducible
         print(f'{" ".join(k):32} {new[k]:>6}' + (f' {old[k]:>7}' if old else ''))
-    print({k: sum(int(m[1]) for r in results if (m := re.search(k + r' (\d+)', r['line']))) for k in ('earlier-version-gaps', 'queued-preview-gaps')})
+    print({k: sum(int(m[1]) for r in results if (m := re.search(r'(?<![\w-])' + k + r' (\d+)', r['line']))) for k in ('earlier-version-gaps', 'queued-preview-gaps')})
     print(totals(results), 'shown-nowhere rows:', dict(lossy_totals(results)))
     out = collections.Counter()
     for r in results:

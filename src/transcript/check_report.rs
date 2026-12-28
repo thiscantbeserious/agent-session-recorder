@@ -55,6 +55,9 @@ pub struct CheckReport {
     /// One line per occurrence of a count-only bucket of the check line (`unverified`,
     /// `earlier-version-gaps`, `pre-start-unproven`, ...), with its position, for the gate listing.
     pub listed: Vec<String>,
+    /// `session start <id8> <secs>` per session of the transcript and the count of items without
+    /// a session id (PLAN P1d), printed for the gate.
+    pub sessions: Vec<String>,
 }
 
 impl CheckReport {

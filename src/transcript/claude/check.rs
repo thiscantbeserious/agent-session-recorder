@@ -8,7 +8,7 @@ use super::check_tool::{
     under_fits, under_has_text, unverified, Kind, ToolRow,
 };
 use super::check_words::{holds_whole, is_answer_run, is_run, Drawn};
-use super::transcript::{collapse, read, words, Item};
+use super::transcript::{collapse, read_with_sessions, words, Item};
 use crate::transcript::{CheckReport, Entry, GapReason, Role};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -107,6 +107,8 @@ enum Pick {
 
 struct Matcher<'a> {
     items: &'a [Item],
+    /// Per item, when its session started (PLAN P1d), `None` without a session id.
+    session_start: &'a [Option<i64>],
     runs: Vec<Vec<usize>>,
     results: HashMap<&'a str, i64>,
     start_ms: i64,
@@ -303,10 +305,35 @@ impl<'a> Matcher<'a> {
         }
     }
 
+    /// The candidates of an entry, without those it was drawn too early for. The age rule of a
+    /// user turn picks among what is left.
     fn cands(&self, entry: &Entry) -> Vec<Cand> {
+        let cands = self.in_session(entry, self.cands_any(entry));
+        if entry.role() == Role::User {
+            self.by_age(cands, entry.is_redrawn())
+        } else {
+            cands
+        }
+    }
+
+    /// A row drawn before the session of an item started cannot show that item (PLAN P1d): a
+    /// candidate goes when any item it uses belongs to such a session, a group window whole.
+    fn in_session(&self, entry: &Entry, cands: Vec<Cand>) -> Vec<Cand> {
+        let drawn = self.start_ms + entry.time_ms() as i64;
+        cands
+            .into_iter()
+            .filter(|c| {
+                c.used
+                    .iter()
+                    .all(|&u| self.session_start[u].is_none_or(|s| s <= drawn))
+            })
+            .collect()
+    }
+
+    fn cands_any(&self, entry: &Entry) -> Vec<Cand> {
         let text = entry.text().unwrap_or_default();
         match entry.role() {
-            Role::User => self.by_age(self.user_cands(text), entry.is_redrawn()),
+            Role::User => self.user_cands(text),
             Role::Assistant => self.answer_cands(text),
             Role::Tool => self.tool_cands(text),
             Role::Thinking => self.thinking_cands(text, is_run),
@@ -755,7 +782,8 @@ impl<'a> Matcher<'a> {
     fn gap(&mut self, entry: &Entry) {
         let mut cands = self.cands(entry);
         if entry.is_queue_preview() {
-            cands.extend(self.preview_cands(entry.text().unwrap_or_default()));
+            let previews = self.preview_cands(entry.text().unwrap_or_default());
+            cands.extend(self.in_session(entry, previews));
         }
         // A queue preview comes before the message that is delivered later: the next equal one
         // that no turn took, not the one just matched.
@@ -874,7 +902,7 @@ impl<'a> Matcher<'a> {
         self.report.pre_start_unproven = found.unproven;
     }
 
-    /// For the loss gauge: one JSON line per prompt, answer part and call, whether a turn, a gap
+    /// For the loss gauge: one JSON line per prompt, answer part, call, notice and thinking block, whether a turn, a gap
     /// or nothing holds it. `fold` marks a call of a run whose group rows paired, its command
     /// text can never be on screen, only its count.
     fn coverage(&mut self) {
@@ -890,7 +918,9 @@ impl<'a> Matcher<'a> {
                     name.clone(),
                     values.first().cloned().unwrap_or_default(),
                 ),
-                _ => continue,
+                Item::Notice { summary, .. } => ("notice", String::new(), summary.clone()),
+                Item::Thinking { words, .. } => ("thinking", String::new(), words.join(" ")),
+                Item::Result { .. } => continue,
             };
             let how = if self.turn_paired.contains(&at) {
                 "turn"
@@ -908,13 +938,18 @@ impl<'a> Matcher<'a> {
                 self.placed.range(..at).next_back().map(|(_, p)| p.0)
             };
             // Why an item in no turn and no gap is not counted as missing, or that it is.
-            let reason = fates[at].map_or("", Fate::coverage_reason);
+            // A thinking block is in no count of the check line, so it is never missing there.
+            let reason = match item {
+                Item::Thinking { .. } if how == "none" => "unheld-in-no-count",
+                _ => fates[at].map_or("", Fate::coverage_reason),
+            };
             lines.push(
                 serde_json::json!({
                     "at": at, "kind": kind, "name": name, "text": text, "how": how,
                     "reason": reason, "fold": folded.contains(&at),
                     "seq": placed.map(|p| p.0), "after": after,
                     "time": (ts_of(item) - self.start_ms) as f64 / 1000.0,
+                    "session_start": self.session_start[at].map(|s| (s - self.start_ms) as f64 / 1000.0),
                 })
                 .to_string(),
             );
@@ -971,7 +1006,8 @@ pub fn check_against_full(
     widths: &[usize],
     screen: &str,
 ) -> Result<CheckReport, String> {
-    let items = read(jsonl);
+    let read = read_with_sessions(jsonl);
+    let items = read.items;
     if items.is_empty() {
         return Err("the transcript holds no messages".to_string());
     }
@@ -988,6 +1024,7 @@ pub fn check_against_full(
     let mut m = Matcher {
         runs: runs(&items),
         items: &items,
+        session_start: &read.session_start,
         results,
         start_ms,
         end_ms,
@@ -1076,5 +1113,27 @@ pub fn check_against_full(
     }
     m.totals();
     m.coverage();
+    m.report.sessions = sessions(&read.starts, &read.session_start, start_ms);
     Ok(m.report)
+}
+
+/// `session start <first 8 of the id> <secs on the cast clock>` per session, for the gate to
+/// compare with the cut, and how many items carry no session id. Nothing for a transcript
+/// without any session id.
+fn sessions(starts: &BTreeMap<String, i64>, of: &[Option<i64>], start_ms: i64) -> Vec<String> {
+    if starts.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = starts
+        .iter()
+        .map(|(id, ms)| {
+            let id: String = id.chars().take(8).collect();
+            format!("session start {id} {:.3}", (ms - start_ms) as f64 / 1000.0)
+        })
+        .collect();
+    let without = of.iter().filter(|s| s.is_none()).count();
+    if without > 0 {
+        lines.push(format!("items without a session id: {without}"));
+    }
+    lines
 }

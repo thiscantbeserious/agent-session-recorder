@@ -332,6 +332,62 @@ fn check_finds_a_word_the_terminal_broke_at_the_width() {
 }
 
 #[test]
+fn check_prints_the_start_of_each_session_and_the_items_without_one() {
+    // PLAN P1d: the start of each session on the cast clock, the earliest stamped line of its
+    // `sessionId`, for the gate to compare with the cut. The answer line carries no session id.
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let transcript = transcript_for(dir.path(), "Three files.");
+    let text = std::fs::read_to_string(&transcript).unwrap();
+    let lines: Vec<String> = text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+            if i < 3 {
+                v["sessionId"] = serde_json::json!("cccccccc-3333-4333-8333-333333333333");
+            }
+            v.to_string()
+        })
+        .collect();
+    std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+    let run = agr(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--check",
+            transcript.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.code(), 0, "{}", run.stderr());
+    let err = run.stderr();
+    let starts: Vec<&str> = err
+        .lines()
+        .filter(|l| l.starts_with("session start "))
+        .collect();
+    assert_eq!(starts, ["session start cccccccc 1.000"], "{err}");
+    assert!(
+        err.lines().any(|l| l == "items without a session id: 1"),
+        "{err}"
+    );
+    // The check line is there, and any `refused` line comes after it (PLAN P1d part 2).
+    let lines: Vec<&str> = err.lines().collect();
+    let check = lines.iter().position(|l| l.starts_with("check: "));
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("check: ")).count(),
+        1,
+        "{err}"
+    );
+    assert!(
+        lines
+            .iter()
+            .enumerate()
+            .all(|(i, l)| !l.starts_with("refused ") || Some(i) > check),
+        "{err}"
+    );
+}
+
+#[test]
 fn check_exits_1_on_a_wrong_turn() {
     let dir = TempDir::new().unwrap();
     let file = inline_cast().write(dir.path(), "in.cast");

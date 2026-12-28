@@ -2,6 +2,7 @@
 //! `--check` matches against (ADR 8). The format is Claude's, so it lives here.
 
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// One thing the transcript says happened, in file order.
 pub(super) enum Item {
@@ -265,23 +266,18 @@ fn queued_item(entry: &Value, ts: i64, out: &mut Vec<Item>) {
 }
 
 /// A queued message and the typed one that absorbs it are one event on screen: the queued copy
-/// goes when the same text is typed within ten minutes after it.
-fn drop_queued_copies(items: Vec<Item>) -> Vec<Item> {
+/// goes when the same text is typed within ten minutes after it. True for each item that goes.
+fn queued_copies(items: &[Item]) -> Vec<bool> {
     const WINDOW_MS: i64 = 600_000;
     let later_typed = |at: usize, text: &str, ts: i64| {
         items[at + 1..].iter().any(|i| {
             matches!(i, Item::Typed { text: t, queued: false, ts: t_ts, .. } if t == text && *t_ts >= ts && *t_ts - ts <= WINDOW_MS)
         })
     };
-    let drop: Vec<bool> = items
+    items
         .iter()
         .enumerate()
         .map(|(at, i)| matches!(i, Item::Typed { text, queued: true, ts, .. } if later_typed(at, text, *ts)))
-        .collect();
-    items
-        .into_iter()
-        .zip(drop)
-        .filter_map(|(i, d)| (!d).then_some(i))
         .collect()
 }
 
@@ -436,9 +432,22 @@ fn assistant_items(entry: &Value, ts: i64, out: &mut Vec<Item>) {
     }
 }
 
-/// The items of a transcript, side chains and lines that are not JSON left out.
-pub(super) fn read(jsonl: &str) -> Vec<Item> {
+/// The items of a transcript with the session each belongs to (PLAN P1d).
+pub(super) struct Read {
+    pub items: Vec<Item>,
+    /// Per item, when its session started: the earliest stamped line of its `sessionId`. `None`
+    /// for an item whose line carries no session id, it is never refused by its session.
+    pub session_start: Vec<Option<i64>>,
+    /// Each session id with its start.
+    pub starts: BTreeMap<String, i64>,
+}
+
+/// The items of a transcript, side chains and lines that are not JSON left out, with the session
+/// of every item.
+pub(super) fn read_with_sessions(jsonl: &str) -> Read {
     let mut out = Vec::new();
+    let mut sessions: Vec<Option<String>> = Vec::new();
+    let mut starts: BTreeMap<String, i64> = BTreeMap::new();
     // Claude Code writes a call again when its message is rewritten, the id is the same.
     let mut seen_calls = std::collections::HashSet::new();
     for line in jsonl.lines() {
@@ -448,6 +457,11 @@ pub(super) fn read(jsonl: &str) -> Vec<Item> {
         let Some(ts) = timestamp(&entry) else {
             continue;
         };
+        let session = entry["sessionId"].as_str().map(str::to_string);
+        if let Some(id) = &session {
+            let start = starts.entry(id.clone()).or_insert(ts);
+            *start = (*start).min(ts);
+        }
         if entry["isSidechain"] == true {
             continue;
         }
@@ -481,6 +495,19 @@ pub(super) fn read(jsonl: &str) -> Vec<Item> {
             }
             _ => {}
         }
+        sessions.resize(out.len(), session);
     }
-    drop_queued_copies(out)
+    let drop = queued_copies(&out);
+    let (items, session_start) = out
+        .into_iter()
+        .zip(sessions)
+        .zip(drop)
+        .filter(|(_, d)| !d)
+        .map(|((item, s), _)| (item, s.map(|id| starts[&id])))
+        .unzip();
+    Read {
+        items,
+        session_start,
+        starts,
+    }
 }

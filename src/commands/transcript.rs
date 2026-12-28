@@ -242,6 +242,7 @@ fn run_check(
     }
     report.problems.iter().for_each(|p| eprintln!("{p}"));
     report.listed.iter().for_each(|l| eprintln!("{l}"));
+    report.sessions.iter().for_each(|l| eprintln!("{l}"));
     // For the loss gauge: where every item of the transcript is in the output.
     if let Some(path) = coverage {
         std::fs::write(path, report.coverage.join("\n")).map_err(|e| e.to_string())?;
