@@ -99,6 +99,9 @@ mod terminal_events_test;
 #[path = "integration/transcript_ledger_retire_test.rs"]
 mod transcript_ledger_retire_test;
 
+#[path = "integration/transcript_block_id_test.rs"]
+mod transcript_block_id_test;
+
 #[path = "integration/transcript_ledger_glue_test.rs"]
 mod transcript_ledger_glue_test;
 

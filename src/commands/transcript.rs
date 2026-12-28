@@ -222,8 +222,9 @@ fn write_drops(report: &agr::transcript::Report, path: &Path) -> Result<(), Stri
         let line = serde_json::json!({"kind": "drop", "rule": d.rule, "text": d.text, "rows": d.rows, "drops_at": d.drops_at, "unshown": d.unshown, "owner_seq": d.holds.iter().map(|h| h.0).collect::<Vec<_>>(), "held": d.holds.iter().map(|h| h.1.name()).collect::<Vec<_>>(), "first": d.holds.iter().map(|h| h.2).collect::<Vec<_>>(), "raw": d.raws});
         out.push_str(&format!("{line}\n"));
     }
-    for (fate, time, text) in &report.fated {
-        let line = serde_json::json!({"kind": "fate", "fate": fate, "text": text, "time": time});
+    for (i, (fate, time, text)) in report.fated.iter().enumerate() {
+        let holder = report.fate_holders.get(i).copied().flatten();
+        let line = serde_json::json!({"kind": "fate", "fate": fate, "text": text, "time": time, "holder_seq": holder});
         out.push_str(&format!("{line}\n"));
     }
     std::fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))

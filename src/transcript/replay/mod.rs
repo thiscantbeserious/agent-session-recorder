@@ -231,6 +231,7 @@ impl Replay<'_> {
         let (entries, versioned) = (done.entries, done.versions);
         self.report.dropped = done.dropped;
         self.report.fated = done.fated;
+        self.report.fate_holders = done.fate_holders;
         self.report.versioned = versioned;
         Ok((entries, self.report))
     }

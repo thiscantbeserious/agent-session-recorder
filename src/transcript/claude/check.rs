@@ -136,6 +136,8 @@ struct Matcher<'a> {
     /// The output seq and time (ms) of the turn or gap each paired item went to, for the position
     /// every problem, missing and coverage line carries.
     placed: BTreeMap<usize, (u64, u64)>,
+    /// The window block of the entry each paired item went to (R.10.1), no pairing rule reads it yet.
+    placed_block: HashMap<usize, u64>,
     /// Calls a label-only row claimed.
     label_claimed: HashSet<usize>,
     /// The repeats of a continued session, by the earlier copy.
@@ -439,6 +441,9 @@ impl<'a> Matcher<'a> {
     fn place(&mut self, used: &[usize], entry: &Entry) {
         for u in used {
             self.placed.insert(*u, (entry.seq(), entry.time_ms()));
+            if let Some(b) = entry.block() {
+                self.placed_block.insert(*u, b);
+            }
         }
     }
 
@@ -1061,6 +1066,7 @@ impl<'a> Matcher<'a> {
                     "at": at, "kind": kind, "name": name, "text": text, "how": how,
                     "reason": reason, "fold": folded.contains(&at),
                     "seq": placed.map(|p| p.0), "after": after,
+                    "block": self.placed_block.get(&at),
                     "time": (ts_of(item) - self.start_ms) as f64 / 1000.0,
                     "session_start": self.session_start[at].map(|s| (s - self.start_ms) as f64 / 1000.0),
                 })
@@ -1170,6 +1176,7 @@ pub fn check_against_clock(
         planned_at: HashSet::new(),
         gap_paired: HashSet::new(),
         placed: BTreeMap::new(),
+        placed_block: HashMap::new(),
         resume_at: String::new(),
         label_claimed: HashSet::new(),
         gap_texts: HashMap::new(),

@@ -93,6 +93,9 @@ pub struct Entry {
     /// An unclassified gap that is the running version of a tool row. Same use, never written.
     #[serde(skip)]
     running_version: bool,
+    /// The window block it came from (ledger `Live.id`), set in the ledger finish. Never written.
+    #[serde(skip)]
+    block: Option<u64>,
 }
 
 fn as_seconds<S: Serializer>(ms: &u64, s: S) -> Result<S::Ok, S::Error> {
@@ -112,7 +115,17 @@ impl Entry {
             queue_preview: false,
             position_only: false,
             running_version: false,
+            block: None,
         }
+    }
+
+    /// The window block it came from, `None` for a gap or a block that never lived in the window.
+    pub fn block(&self) -> Option<u64> {
+        self.block
+    }
+
+    pub fn set_block(&mut self, id: Option<u64>) {
+        self.block = id;
     }
 
     pub fn turn(seq: u64, time_ms: u64, role: TurnRole, text: &str) -> Self {

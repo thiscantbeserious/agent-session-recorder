@@ -250,6 +250,9 @@ pub struct Finished {
     /// One entry per count of `dropped`: the fate, when the block was first seen (ms) and its text,
     /// for the gate listing (report only).
     pub fated: Vec<(String, u64, String)>,
+    /// Per `fated` row the seq of the first entry of the kept item that holds it (superseded and
+    /// collapsed-detail rows), `None` otherwise (report only).
+    pub fate_holders: Vec<Option<u64>>,
     /// Rows with text that were not kept, per named rule, every time they were dropped, with the
     /// covered cut blocks (`cut-entry-cover`).
     pub lossy_rows: BTreeMap<&'static str, u64>,
@@ -816,6 +819,8 @@ impl Ledger {
         let mut versions = Vec::new();
         let mut dropped: BTreeMap<String, u64> = BTreeMap::new();
         let mut fated: Vec<(String, u64, String)> = Vec::new();
+        // Per fated row the `kept` index of its holder, resolved to an entry seq at the end.
+        let mut fate_kept: Vec<Option<usize>> = Vec::new();
         let kept: Vec<Kept> = self
             .items
             .iter()
@@ -903,10 +908,12 @@ impl Ledger {
                 }
                 *dropped.entry(fate.clone()).or_default() += 1;
                 fated.push((fate.clone(), time, text.clone()));
+                fate_kept.push(holder);
                 note_fate.insert(note, fate.clone());
                 if fate == "uncategorised" {
                     let seq = out.len() as u64;
-                    let gap = Entry::unclassified(seq, time, &text);
+                    let mut gap = Entry::unclassified(seq, time, &text);
+                    gap.set_block(owner_id);
                     note_gap.insert(note, seq);
                     out.push(if running { gap.running_version() } else { gap });
                 }
@@ -962,7 +969,26 @@ impl Ledger {
             }
         }
         let items_end = out.len();
+        // Every entry an item made names its window block (R.10.1).
+        for (index, item) in self.items.iter().enumerate() {
+            let end = bounds.get(index + 1).map_or(items_end, |b| b.0);
+            out[bounds[index].1..end]
+                .iter_mut()
+                .for_each(|e| e.set_block(item.id));
+        }
         settle(&mut out, None);
+        // `kept` runs over the block items that are not cut, in item order.
+        let kept_item: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(&i.body, Body::Block { block, .. } if block.kind != BlockKind::Cut))
+            .map(|(n, _)| n)
+            .collect();
+        let fate_holders: Vec<Option<u64>> = fate_kept
+            .iter()
+            .map(|k| k.map(|k| bounds[kept_item[k]].1 as u64))
+            .collect();
         // The entries of the item at `index`.
         let item_entries = |index: usize| {
             let end = bounds.get(index + 1).map_or(items_end, |b| b.0);
@@ -998,6 +1024,7 @@ impl Ledger {
             unshown,
             drop_log,
             fated,
+            fate_holders,
             lossy_rows,
         }
     }

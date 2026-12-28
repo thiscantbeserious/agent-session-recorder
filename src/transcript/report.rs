@@ -43,6 +43,9 @@ pub struct Report {
     pub drop_log: Vec<DropLog>,
     /// Every replaced window block with its fate and first time, for the gate listing.
     pub fated: Vec<(String, u64, String)>,
+    /// Per `fated` row the seq of the first entry of the kept item that holds it (superseded and
+    /// collapsed-detail rows), `None` otherwise (report only).
+    pub fate_holders: Vec<Option<u64>>,
     /// Rows erased in place less than 500 ms after they were set, so not kept (ADR 6.6.1).
     pub erased_unsettled: u64,
     /// Settled conversation rows overwritten with other text that shows nowhere else, not kept.
