@@ -196,11 +196,18 @@ def run_one(agr, name, paired, loss=False, coverage=False, proof=((), None)):
         line=next((l for l in lines if l.startswith('check:')), out[:150]),
         end=next((l for l in lines if l.startswith('recording end:')), None),   # TRUE END: the end the check used and the hold that set it
         lossy=[l for l in lines if l.startswith(('rows not kept:', 'replaced rows by fate:', 'missing left out:'))],
-        problems=[l for l in lines if not l.startswith(('check:', 'rows not kept:', 'replaced rows by fate:', 'missing left out:', 'recording end:')) and not gate_listing.is_listing_line(l) and not gate_listing.is_session_line(l) and 'versions:' not in l[:12]],
+        problems=problem_lines(lines),
+        refused=gate_listing.parse_refused(lines),
         sessions=[l for l in lines if gate_listing.is_session_line(l)],
         listing=gate_listing.check_rows(name, lines) + [dict(x, rec=name) for x in gauge_rows],
         **cut_info,
     )
+
+
+def problem_lines(lines):
+    """The stderr lines of a check run that are no known line: wrong turns, duplicates, missing items."""
+    known = ('check:', 'refused ', 'rows not kept:', 'replaced rows by fate:', 'missing left out:', 'recording end:')
+    return [l for l in lines if not l.startswith(known) and not gate_listing.is_listing_line(l) and not gate_listing.is_session_line(l) and 'versions:' not in l[:12]]
 
 
 def classes(results):
@@ -275,6 +282,9 @@ def _nice_selftest():
     assert got['unchecked-kind-before-session'] == 3, got   # an upper bound, it counts against the finish line
     got = totals([dict(line='check: wrong 0 duplicates 0 x-missing 5 missing 1')])   # a counter ending in another's name is not summed into it
     assert got['missing'] == 1, got
+    # P1d part 2: the refused line is a known line, never a problem
+    got = problem_lines(['check: wrong 0', 'refused before-session 2', 'listed: refused-before-session: call x [not held] [after seq 1, time 1.000]', 'no match: Tool y [seq 3, time 2.000]'])
+    assert got == ['no match: Tool y [seq 3, time 2.000]'], got
     got = totals([dict(line='check: wrong 0 duplicates 0 missing 1 after-recording-unproven 4 stale-running-unproven 1 held-after-file-end 2 end-contradiction 1'), dict(line='check: missing 0 after-recording-unproven 0')])
     assert got == {'wrong': 0, 'duplicates': 0, 'missing': 1, 'held-before-session': 0, 'after-recording-unproven': 4, 'stale-running-unproven': 1, 'held-after-file-end': 2}, got
     # a cast header without a start time gives no start, never 0: the Q17 cut then fails loud instead of taking one place alone

@@ -403,7 +403,7 @@ pub(super) fn never_drawn(item: &Item) -> bool {
     }
 }
 
-fn describe(item: &Item) -> Option<String> {
+pub(super) fn describe(item: &Item) -> Option<String> {
     let (what, text) = match item {
         Item::Typed { text, .. } => ("prompt", text.clone()),
         Item::Part { words, .. } => ("answer", words.join(" ")),

@@ -387,6 +387,83 @@ fn check_prints_the_start_of_each_session_and_the_items_without_one() {
     );
 }
 
+/// The `refused` line of a `--check` run, it must come right after the check line (PLAN P1d part 2).
+fn refused_line(err: &str) -> String {
+    let lines: Vec<&str> = err.lines().collect();
+    let check = lines
+        .iter()
+        .position(|l| l.starts_with("check: "))
+        .unwrap_or_else(|| panic!("no check line: {err}"));
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("refused ")).count(),
+        1,
+        "{err}"
+    );
+    let next = lines.get(check + 1).copied().unwrap_or_default();
+    assert!(next.starts_with("refused "), "{err}");
+    next.to_string()
+}
+
+#[test]
+fn check_prints_how_many_items_a_row_was_drawn_too_early_for_after_the_check_line() {
+    // Without a session nothing is refused, the line is printed anyway.
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let transcript = transcript_for(dir.path(), "Three files.");
+    let args = |t: &Path| {
+        vec![
+            file.to_str().unwrap().to_string(),
+            "--check".to_string(),
+            t.to_str().unwrap().to_string(),
+        ]
+    };
+    let run = agr(
+        dir.path(),
+        &args(&transcript)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    let line = refused_line(&run.stderr());
+    assert!(
+        line == "refused before-session 0" || line.starts_with("refused before-session 0 "),
+        "{line}"
+    );
+    // The answer of a session that starts a day later: the row drawn at 3 s cannot show it.
+    let text = std::fs::read_to_string(&transcript).unwrap();
+    let lines: Vec<String> = text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+            if i == 3 {
+                v["sessionId"] = serde_json::json!("dddddddd-4444-4444-8444-444444444444");
+                v["timestamp"] = serde_json::json!("2023-11-15T22:13:23.000Z");
+            }
+            v.to_string()
+        })
+        .collect();
+    std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+    let run = agr(
+        dir.path(),
+        &args(&transcript)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    );
+    let err = run.stderr();
+    let line = refused_line(&err);
+    assert!(
+        line == "refused before-session 1" || line.starts_with("refused before-session 1 "),
+        "{err}"
+    );
+    let listed: Vec<&str> = err
+        .lines()
+        .filter(|l| l.starts_with("listed: refused-before-session: answer three files [not held, stamp after end, margin "))
+        .collect();
+    assert_eq!(listed.len(), 1, "{err}");
+}
+
 #[test]
 fn check_exits_1_on_a_wrong_turn() {
     let dir = TempDir::new().unwrap();

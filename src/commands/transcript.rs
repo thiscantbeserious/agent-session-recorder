@@ -276,6 +276,7 @@ fn run_check(
         eprintln!("replaced rows by fate: {}", fates.join(", "));
     }
     eprintln!("{}", report.line());
+    eprintln!("{}", report.refused_line());
     if let Some(note) = &report.end_note {
         eprintln!("{note}");
     }

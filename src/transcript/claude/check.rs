@@ -1,6 +1,6 @@
 //! `--check`: every emitted turn is matched against a Claude Code transcript (ADR 8).
 
-use super::check_missing::{fates, missing, recording_end, End, Fate, Screen, Span};
+use super::check_missing::{describe, fates, missing, recording_end, End, Fate, Screen, Span};
 use super::check_plan::plan;
 use super::check_repeat::{repeats, Repeat};
 use super::check_tool::{
@@ -10,7 +10,8 @@ use super::check_tool::{
 use super::check_words::{holds_whole, is_answer_run, is_run, Drawn};
 use super::transcript::{collapse, read_with_sessions, words, Item};
 use crate::transcript::{CheckReport, Entry, GapReason, Role};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The rows of a drawn text are the transcript text, a row break stands for a space or for nothing
 /// (a long token wrapped at the screen width loses its space on the way). A space inside a row
@@ -109,6 +110,9 @@ struct Matcher<'a> {
     items: &'a [Item],
     /// Per item, when its session started (PLAN P1d), `None` without a session id.
     session_start: &'a [Option<i64>],
+    /// The items a candidate was refused for, a row drawn before their session started (PLAN P1d
+    /// part 2): each counts once, however many passes refused it.
+    refused: RefCell<BTreeSet<usize>>,
     runs: Vec<Vec<usize>>,
     results: HashMap<&'a str, i64>,
     start_ms: i64,
@@ -336,9 +340,14 @@ impl<'a> Matcher<'a> {
         cands
             .into_iter()
             .filter(|c| {
-                c.used
+                let early: Vec<usize> = c
+                    .used
                     .iter()
-                    .all(|&u| self.session_start[u].is_none_or(|s| s <= drawn))
+                    .copied()
+                    .filter(|&u| self.session_start[u].is_some_and(|s| s > drawn))
+                    .collect();
+                self.refused.borrow_mut().extend(&early);
+                early.is_empty()
             })
             .collect()
     }
@@ -1020,6 +1029,42 @@ impl<'a> Matcher<'a> {
         self.report.after_recording_unproven = found.after_unproven;
     }
 
+    /// One listed line per item a row was drawn too early for, with the row that holds it at the
+    /// end, and its count for the `refused` line (PLAN P1d part 2).
+    fn refusals(&mut self) {
+        let refused = self.refused.take();
+        for &at in &refused {
+            let item = &self.items[at];
+            let line = match item {
+                Item::Thinking { words, .. } => {
+                    let head: String = collapse(&words.join(" ")).chars().take(70).collect();
+                    format!("thinking {head}")
+                }
+                other => {
+                    describe(other).map_or(String::new(), |l| l["missing: ".len()..].to_string())
+                }
+            };
+            let mut state = if self.turn_paired.contains(&at) || self.gap_paired.contains(&at) {
+                let seq = self
+                    .placed
+                    .get(&at)
+                    .map_or("none".to_string(), |p| p.0.to_string());
+                format!("held by seq {seq}")
+            } else {
+                "not held".to_string()
+            };
+            let past = ts_of(item) - self.end_ms;
+            if past > 0 {
+                state += &format!(", stamp after end, margin {:.3}", past as f64 / 1000.0);
+            }
+            self.report.listed.push(format!(
+                "listed: refused-before-session: {line} [{state}] {}",
+                self.after(at)
+            ));
+        }
+        self.report.refused_before_session = refused.len() as u64;
+    }
+
     /// For the loss gauge: one JSON line per prompt, answer part, call, notice and thinking block, whether a turn, a gap
     /// or nothing holds it. `fold` marks a call of a run whose group rows paired, its command
     /// text can never be on screen, only its count.
@@ -1162,6 +1207,7 @@ pub fn check_against_clock(
         runs: runs(&items),
         items: &items,
         session_start: &read.session_start,
+        refused: RefCell::new(BTreeSet::new()),
         results,
         start_ms,
         end_ms,
@@ -1249,6 +1295,7 @@ pub fn check_against_clock(
     m.judge_late_running();
     m.end_note();
     m.missing();
+    m.refusals();
     if m.resume_pending {
         m.report.wrong += 1;
         let at = std::mem::take(&mut m.resume_at);

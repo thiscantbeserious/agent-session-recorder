@@ -71,6 +71,9 @@ pub struct CheckReport {
     /// `session start <id8> <secs>` per session of the transcript and the count of items without
     /// a session id (PLAN P1d), printed for the gate.
     pub sessions: Vec<String>,
+    /// Items a row was drawn too early for, before their session started (PLAN P1d part 2), each
+    /// once. Not in `ok`: the refused candidate holds nothing.
+    pub refused_before_session: u64,
 }
 
 impl CheckReport {
@@ -85,6 +88,11 @@ impl CheckReport {
             + self.stale_running_unproven
             + self.held_after_file_end
             == 0
+    }
+
+    /// The refusals by cause, printed right after the check line for the gate.
+    pub fn refused_line(&self) -> String {
+        format!("refused before-session {}", self.refused_before_session)
     }
 
     /// The report as one line.

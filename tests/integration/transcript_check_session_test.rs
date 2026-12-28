@@ -299,3 +299,153 @@ fn a_thinking_block_no_row_holds_is_dumped_as_unheld_in_no_count() {
     assert_eq!(thinking["how"], "none", "{thinking}");
     assert_eq!(thinking["reason"], "unheld-in-no-count", "{thinking}");
 }
+
+/// The `refused-before-session` lines (PLAN P1d part 2): one per item a row was drawn too early
+/// for, however often a candidate with it was refused.
+fn refused(r: &CheckReport) -> Vec<&String> {
+    r.listed
+        .iter()
+        .filter(|l| l.starts_with("listed: refused-before-session: "))
+        .collect()
+}
+
+#[test]
+fn an_item_refused_in_every_pass_is_listed_once_with_the_row_that_holds_it_at_the_end() {
+    let lines = [
+        of(NEW, bash("b1", "make build", D)),
+        of(NEW, tool_result("b1", D + 1)),
+        of(NEW, assistant_text("Done.", D + 2)),
+    ];
+    let rows = [
+        at(1, 0, TurnRole::Tool, "Ran 1 shell command"),
+        gap_at(2, D, "Bash(make build)"),
+        at(3, D + 2, TurnRole::Assistant, "Done."),
+    ];
+    let r = check(&rows, &lines);
+    let got = refused(&r);
+    assert_eq!(got.len(), 1, "{:?}", r.listed);
+    assert!(
+        got[0].starts_with(
+            "listed: refused-before-session: call Bash(make build) [held by seq 2] [after seq "
+        ),
+        "{}",
+        got[0]
+    );
+}
+
+#[test]
+fn a_refused_group_window_lists_only_its_item_of_the_later_session_as_not_held() {
+    let lines = [
+        of(OLD, typed("go", 1)),
+        of(OLD, bash("b1", "make one", 2)),
+        of(NEW, bash("b2", "make two", D)),
+        of(NEW, tool_result("b1", D + 1)),
+        of(NEW, tool_result("b2", D + 1)),
+    ];
+    let rows = [
+        at(1, 1, TurnRole::User, "go"),
+        at(2, 10, TurnRole::Tool, "Ran 2 shell commands"),
+    ];
+    let r = check(&rows, &lines);
+    let got = refused(&r);
+    assert_eq!(got.len(), 1, "{:?}", r.listed);
+    assert!(
+        got[0].starts_with(
+            "listed: refused-before-session: call Bash(make two) [not held] [after seq 1, time "
+        ),
+        "{}",
+        got[0]
+    );
+}
+
+#[test]
+fn a_preview_refused_through_the_user_and_the_preview_candidates_is_listed_once() {
+    let lines = [
+        of(OLD, typed("go", 1)),
+        of(NEW, typed("also run the whole suite once more", D)),
+    ];
+    for preview in ["also run the whole suite once more", "also run the whole…"] {
+        let rows = [
+            at(1, 1, TurnRole::User, "go"),
+            gap_at(2, 2, preview).queue_preview(),
+        ];
+        let r = check(&rows, &lines);
+        let got = refused(&r);
+        assert_eq!(got.len(), 1, "{preview}: {:?}", r.listed);
+        assert!(
+            got[0].starts_with(
+                "listed: refused-before-session: prompt also run the whole suite once more [not held] "
+            ),
+            "{preview}: {}",
+            got[0]
+        );
+    }
+}
+
+#[test]
+fn refused_thinking_and_notice_items_are_listed_under_their_own_kind() {
+    let lines = [
+        of(OLD, typed("go", 1)),
+        of(NEW, thinking_block(PLAN, D)),
+        of(NEW, notification(NOTE, D + 1)),
+    ];
+    let r = check(
+        &[
+            at(1, 1, TurnRole::User, "go"),
+            at(2, 2, TurnRole::Thinking, PLAN),
+            at(3, 3, TurnRole::Tool, NOTE_ROW),
+        ],
+        &lines,
+    );
+    let kinds: Vec<&str> = refused(&r)
+        .iter()
+        .map(|l| {
+            l["listed: refused-before-session: ".len()..]
+                .split(' ')
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(kinds, ["thinking", "notice"], "{:?}", r.listed);
+}
+
+#[test]
+fn no_item_is_listed_refused_when_every_row_is_inside_its_session() {
+    let lines = [
+        of(OLD, typed("go", 1)),
+        of(NEW, bash("b1", "make build", D)),
+        of(NEW, tool_result("b1", D + 1)),
+        typed("no session id here", 5),
+    ];
+    let rows = [
+        at(1, 1, TurnRole::User, "go"),
+        at(2, 2, TurnRole::User, "no session id here"),
+        at(3, D, TurnRole::Tool, "Ran 1 shell command"),
+    ];
+    let r = check(&rows, &lines);
+    assert!(refused(&r).is_empty(), "{:?}", r.listed);
+}
+
+#[test]
+fn a_refused_item_stamped_after_the_recording_end_is_marked_with_its_margin() {
+    // The check runs to four days after the start, the item of the later session is stamped a day after that.
+    let lines = [
+        of(OLD, typed("go", 1)),
+        of(
+            NEW,
+            assistant_text("Late words of a later session.", 5 * DAY),
+        ),
+    ];
+    let rows = [
+        at(1, 1, TurnRole::User, "go"),
+        at(2, 2, TurnRole::Assistant, "Late words of a later session."),
+    ];
+    let r = check(&rows, &lines);
+    let got = refused(&r);
+    assert_eq!(got.len(), 1, "{:?}", r.listed);
+    assert!(
+        got[0].contains(" [not held, stamp after end, margin 86400.000] [after seq "),
+        "{}",
+        got[0]
+    );
+}

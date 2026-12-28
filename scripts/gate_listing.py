@@ -277,7 +277,31 @@ def read_coverage(path, entries):
     return out
 
 
-KIND_COUNT = {'prompt': 'prompts', 'answer': 'answers', 'call': 'tools'}
+# every kind of the coverage dump -> the matched count of the check line it is credited in, None for no count
+KIND_COUNT = {'prompt': 'prompts', 'answer': 'answers', 'call': 'tools', 'notice': 'tools', 'thinking': None}
+
+
+class UnknownKind(CutError):
+    """A coverage kind the gate has no count rule for: no credit of it can be checked."""
+
+
+def count_of(kind):
+    if kind not in KIND_COUNT:
+        raise UnknownKind(f'coverage kind {kind!r} has no count rule in KIND_COUNT')
+    return KIND_COUNT[kind]
+
+
+def counts():
+    """The matched counts of the check line, each once."""
+    return sorted({n for n in KIND_COUNT.values() if n})
+
+
+def parse_refused(lines):
+    """The counts by cause of the one `refused` line of a check run (PLAN P1d part 2), None when there is not exactly one."""
+    got = [l for l in lines if l.startswith('refused ')]
+    if len(got) != 1:
+        return None
+    return {k: int(n) for k, n in re.findall(r'([a-z-]+) (\d+)', got[0][len('refused '):])}
 
 def _matched(line, name):
     m = re.search(r'(?<![\w-])' + name + r' (\d+)/(\d+)', line)
@@ -287,8 +311,8 @@ def uncredit_before_session(r):
     """P1c: an item of the cut session (item time at or after the cut time) held by a row drawn before its session
     (holder time below the cut time) is no credit. It becomes a row of its own listed column `held-before-session`
     (appended to the check line, missing does not move): a guard that must reach 0 once the check refuses such holders. A turn-held item leaves the matched count of its kind (a folded call is its own item
-    and counts 1), a gap-held item is in no matched count. The dump holds prompts, answer parts and calls only:
-    results, thinking and notices held before the cut stay credited (known limit)."""
+    and counts 1), a gap-held item is in no matched count. The dump holds prompts, answer parts, calls, notices and
+    thinking (P1d), each counted by KIND_COUNT: a notice leaves tools, thinking leaves no count. Results stay outside."""
     cov = r.get('coverage')
     if cov is None:
         raise CutError(f'{r["name"]}: a cut recording without its coverage dump, its credits cannot be checked against the cut')
@@ -302,14 +326,17 @@ def uncredit_before_session(r):
             held.append(dict(rec=r['name'], source='check', rule='held before its session', column='held-before-session', digest=c['digest'],
                              seq=c['seq'], after=True, time=c['time'], head=f'{c["kind"]} held at seq {c["seq"]}', at=c['at'],
                              kind=c['kind'], how=c['how'], fold=c.get('fold', False), holder_time=c['holder_time']))
-    r['matched_before_cut'] = {n: _matched(r['line'], n)[0] for n in KIND_COUNT.values()}
+    r['matched_before_cut'] = {n: _matched(r['line'], n)[0] for n in counts()}
     r['held_before'] = len(held)
     if not held:
         return
     r['listing'] = (r.get('listing') or []) + held
     line = r['line'] + f' held-before-session {len(held)}'
-    for kind, n in collections.Counter(x['kind'] for x in held if x['how'] == 'turn').items():
-        name = KIND_COUNT[kind]
+    took = collections.Counter()
+    for x in held:
+        if x['how'] == 'turn' and (name := count_of(x['kind'])):
+            took[name] += 1
+    for name, n in took.items():
         got, total, m = _matched(line, name)
         if m is None:
             raise CutError(f'{r["name"]}: no {name} count on the check line to take {n} credits from')
@@ -320,12 +347,13 @@ def uncredit_before_session(r):
 def unchecked_before_session(r):
     """Credited items held before the cut whose kind the coverage dump does not carry (cause group
     unchecked-kind-before-session). Notices share the tools count with calls and can be held by a turn or a gap: the
-    upper bound is every notice (tools total minus dump calls) minus the notices with a missing or after-recording fate
+    upper bound is every notice outside the dump (tools total minus dump calls and notices, 0 once the dump carries
+    notices) minus the notices with a missing or after-recording fate
     line. The kind of a fate line is the format word the check writes from the item kind (`missing: notice ...`,
     check_missing describe), never item text. Thinking and results are in no matched count, a hold credits nothing: n/a."""
     if r.get('rows_before_cut') is None:
         raise CutError(f'{r["name"]}: a cut recording without its rows before the cut, the unchecked kinds cannot be bounded')
-    notices = _matched(r['line'], 'tools')[1] - sum(1 for c in r['coverage'] if c['kind'] == 'call')
+    notices = _matched(r['line'], 'tools')[1] - sum(1 for c in r['coverage'] if c['kind'] in ('call', 'notice'))   # a dumped notice is checked by uncredit
     fated = sum(1 for x in r.get('listing') or [] if x['source'] == 'check' and x['rule'] in ('missing', 'missing-left-out/after-recording')
                 and re.sub(r'^missing: ', '', x['head']).startswith('notice '))
     r['unchecked'] = {'thinking': None, 'notice': max(0, notices - fated), 'result': None}
@@ -473,12 +501,20 @@ def verify(results):
             continue
         have = collections.Counter(x['column'] for x in r.get('listing') or [] if x['source'] == 'check')
         cut = have.pop('no-transcript', 0)
+        refused = have.pop('refused-before-session', 0)
+        if 'refused' in r:   # P1d part 2: a run that went through recount carries its refused line, one listed row per item
+            if r['refused'] is None:
+                bad.append(f'{r["name"]}: no single refused line after the check line')
+            elif refused != r['refused'].get('before-session'):
+                bad.append(f'{r["name"]}: refused-before-session listed {refused}, refused line {r["refused"].get("before-session")}')
+        elif refused:
+            bad.append(f'{r["name"]}: {refused} refused-before-session rows without a refused line')
         bad += cut_proof_problems(r)
         if 'matched_before_cut' in r:   # P1c: the matched counts fell by the turn-held items moved to missing, per kind
-            took = collections.Counter(x['kind'] for x in r.get('listing') or [] if x.get('rule') == 'held before its session' and x.get('how') == 'turn')
-            for kind, name in KIND_COUNT.items():
-                if _matched(r['line'], name)[0] != r['matched_before_cut'][name] - took[kind]:
-                    bad.append(f'{r["name"]}: {name} matched {_matched(r["line"], name)[0]}, before the cut {r["matched_before_cut"][name]}, held before its session {took[kind]}')
+            took = collections.Counter(count_of(x['kind']) for x in r.get('listing') or [] if x.get('rule') == 'held before its session' and x.get('how') == 'turn')
+            for name in counts():
+                if _matched(r['line'], name)[0] != r['matched_before_cut'][name] - took[name]:
+                    bad.append(f'{r["name"]}: {name} matched {_matched(r["line"], name)[0]}, before the cut {r["matched_before_cut"][name]}, held before its session {took[name]}')
         if cut != r.get('cut', 0):
             bad.append(f'{r["name"]}: no-transcript listed {cut}, cut {r.get("cut", 0)}')
         want = expected(r['line'], r['lossy'])
@@ -853,6 +889,40 @@ def self_test():
         pass
     else:
         raise AssertionError('a cut recording without its coverage dump must fail loud')
+    # P1d part 2: every dumped kind has its count, a notice shares tools with calls, thinking is in no count. A kind
+    # outside the table is a named error, never a bare KeyError.
+    assert count_of('prompt') == 'prompts' and count_of('notice') == 'tools' and count_of('thinking') is None
+    try:
+        count_of('result')
+    except UnknownKind as e:
+        assert 'result' in str(e), e
+    else:
+        raise AssertionError('a kind without a count must fail loud')
+    # one column: a notice and a thinking block held before the cut join held-before-session, the notice leaves tools,
+    # thinking leaves no count
+    cov9 = coverage + [cov(11, 'notice', 'turn', 50, H + 78, H - 2.0), cov(12, 'thinking', 'turn', 60, H + 79, H - 3.0)]
+    res9 = [dict(res4[0], line=line4.replace(' tools 6/9 ', ' tools 6/8 '), listing=check_rows('rec_0to19ot.cast', ['missing: call Bash(ls) [after seq 100, time 60.000]']),
+                 coverage=cov9, rows_before_cut={})]
+    apply_cut(res9)
+    held = [x for x in res9[0]['listing'] if x['rule'] == 'held before its session']
+    assert sorted(x['at'] for x in held) == [1, 2, 3, 4, 5, 6, 11, 12] and all(x['column'] == 'held-before-session' for x in held), held
+    assert ' prompts 1/3 answers 0/2 tools 3/8 ' in res9[0]['line'] and res9[0]['line'].endswith(' held-before-session 8'), res9[0]['line']
+    assert verify(res9) == [], verify(res9)
+    # the dump carries every notice (tools 8 = 7 calls and 1 notice): no kind with a count is left outside it, the bound reads 0
+    assert res9[0]['unchecked']['notice'] == 0, res9[0]['unchecked']
+    # the refused line: one per run, right after the check line, its counts by name, None when there is none
+    assert parse_refused(['check: x', 'refused before-session 3']) == {'before-session': 3}
+    assert parse_refused(['check: x', 'refused before-session 3 after-recording 2']) == {'before-session': 3, 'after-recording': 2}
+    assert parse_refused(['check: x']) is None and parse_refused(['refused before-session 1', 'refused before-session 1']) is None
+    # every refused item is a listed row, after its nearest held item: it is never cut
+    rl = ['listed: refused-before-session: call Bash(make two) [not held] [after seq 1, time 9.000]',
+          'listed: refused-before-session: prompt go on [held by seq 7] [after seq 2, time 10.000]']
+    res10 = [dict(name='x_0tabc.cast', line='check: wrong 0 duplicates 0 missing 0', lossy=[], listing=check_rows('x_0tabc.cast', rl), refused={'before-session': 2})]
+    assert [x['column'] for x in res10[0]['listing']] == ['refused-before-session'] * 2
+    assert all(x['after'] for x in res10[0]['listing']), res10   # an after row is never cut
+    assert verify(res10) == [], verify(res10)
+    assert verify([dict(res10[0], refused={'before-session': 3})]), 'a refused count without its rows must fail verify'
+    assert verify([dict(res10[0], refused=None)]), 'a run without its refused line must fail verify'
     # a recording without a cut is untouched
     other = [dict(name='x_0tabc.cast', line=res[0]['line'], lossy=[], listing=check_rows('x_0tabc.cast', lines))]
     apply_cut(other); assert 'cut' not in other[0] and 'wrong 2' in other[0]['line']
