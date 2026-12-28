@@ -15,6 +15,7 @@ pub mod shell;
 pub mod storage;
 pub mod sync;
 pub mod terminal;
+pub mod transcript;
 pub mod tui;
 pub mod update;
 pub mod utils;

@@ -6,11 +6,12 @@
 //! This module is designed as a general-purpose VT emulator that can be used
 //! by the player, TUI widgets, and future analysis features.
 
+mod grid;
 mod handlers;
 mod performer;
 mod types;
 
-pub use types::{Cell, CellStyle, Color, StyledLine};
+pub use types::{Cell, CellStyle, Color, ScreenEvent, StyledLine};
 
 use std::fmt;
 use vte::Parser;
@@ -26,7 +27,7 @@ pub struct TerminalBuffer {
     /// Terminal height in rows
     height: usize,
     /// The screen buffer - a 2D grid of cells
-    buffer: Vec<Vec<Cell>>,
+    buffer: grid::Grid,
     /// Current cursor column (0-indexed)
     cursor_col: usize,
     /// Current cursor row (0-indexed)
@@ -46,7 +47,7 @@ pub struct TerminalBuffer {
 impl TerminalBuffer {
     /// Create a new terminal buffer with the given dimensions.
     pub fn new(width: usize, height: usize) -> Self {
-        let buffer = vec![vec![Cell::default(); width]; height];
+        let buffer = grid::Grid::new(vec![vec![Cell::default(); width]; height]);
         Self {
             width,
             height,
@@ -64,7 +65,23 @@ impl TerminalBuffer {
     /// Process output data through the terminal emulator.
     ///
     /// This parses ANSI escape sequences and updates the buffer state.
-    pub fn process(&mut self, data: &str, mut scroll_callback: Option<&mut dyn FnMut(Vec<Cell>)>) {
+    pub fn process(&mut self, data: &str, scroll_callback: Option<&mut dyn FnMut(Vec<Cell>)>) {
+        match scroll_callback {
+            Some(cb) => self.process_with_events(data, &mut |event| {
+                if let ScreenEvent::Scrolled { row, .. } = event {
+                    cb(row);
+                }
+            }),
+            None => self.run(data, None),
+        }
+    }
+
+    /// Like `process`, but reports every screen event in order.
+    pub fn process_with_events(&mut self, data: &str, sink: &mut dyn FnMut(ScreenEvent)) {
+        self.run(data, Some(sink));
+    }
+
+    fn run<'a>(&'a mut self, data: &str, event_sink: Option<&'a mut dyn FnMut(ScreenEvent)>) {
         let mut perf = performer::TerminalPerformer {
             buffer: &mut self.buffer,
             width: self.width,
@@ -75,9 +92,7 @@ impl TerminalBuffer {
             saved_cursor: &mut self.saved_cursor,
             scroll_top: self.scroll_top,
             scroll_bottom: self.scroll_bottom,
-            scroll_callback: scroll_callback
-                .as_mut()
-                .map(|cb| *cb as &mut dyn FnMut(Vec<Cell>)),
+            event_sink,
         };
         self.parser.advance(&mut perf, data.as_bytes());
         // Update scroll region in case it was changed by DECSTBM
@@ -106,7 +121,7 @@ impl TerminalBuffer {
             }
         }
 
-        self.buffer = new_buffer;
+        self.buffer = grid::Grid::new(new_buffer);
         self.width = new_width;
         self.height = new_height;
 
@@ -163,6 +178,16 @@ impl TerminalBuffer {
                 StyledLine { cells }
             })
             .collect()
+    }
+
+    /// Whether the row may have changed since `clear_marks`.
+    pub fn row_changed(&self, row_idx: usize) -> bool {
+        self.buffer.is_dirty(row_idx)
+    }
+
+    /// The rows are as the caller has them now.
+    pub fn clear_marks(&mut self) {
+        self.buffer.clear_marks();
     }
 
     /// Get a reference to a specific row's cells (no cloning).

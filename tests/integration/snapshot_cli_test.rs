@@ -60,6 +60,16 @@ fn snapshot_cli_help_record() {
 }
 
 #[test]
+fn snapshot_cli_help_transcript() {
+    let (stdout, stderr, exit_code) = run_agr(&["transcript", "--help"]);
+    let output = format!(
+        "=== agr transcript --help ===\nExit code: {}\n\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        exit_code, stdout, stderr
+    );
+    insta::assert_snapshot!("cli_help_transcript", output);
+}
+
+#[test]
 fn snapshot_cli_help_analyze() {
     let (stdout, stderr, exit_code) = run_agr(&["analyze", "--help"]);
     let output = format!(

@@ -17,6 +17,8 @@ use clap::{CommandFactory, Parser, Subcommand};
 
 use agr::cli::Cli;
 
+mod ab_check;
+mod live_check;
 mod workflow;
 
 #[derive(Parser)]
@@ -89,6 +91,34 @@ enum XtaskCommand {
         plan: PathBuf,
     },
 
+    /// A/B no-regression check of two revisions on a fixed sample of recordings
+    #[command(name = "ab-check")]
+    AbCheck {
+        /// Revision that holds the known good behaviour
+        #[arg(long, default_value = "main")]
+        base: String,
+
+        /// Revision under test (committed state only)
+        #[arg(long, default_value = "HEAD")]
+        head: String,
+
+        /// File with one recording path per line
+        #[arg(long, default_value = ".state/feature-agr-transcript/ab-sample.txt")]
+        sample: PathBuf,
+    },
+
+    /// Record scripted Claude Code sessions in tmux and check them with --check (one pass)
+    #[command(name = "live-check")]
+    LiveCheck {
+        /// Only this session, as <case>-<renderer>, for example qa-inline
+        #[arg(long)]
+        only: Option<String>,
+
+        /// Keep the scratch dir even when the pass is clean
+        #[arg(long)]
+        keep: bool,
+    },
+
     /// Print coordinator spawn schedule for parallel implementers + independent review loops
     #[command(name = "coordinate-plan")]
     CoordinatePlan {
@@ -136,6 +166,19 @@ fn main() -> Result<()> {
         }
         XtaskCommand::ValidatePlan { plan } => {
             workflow::plan::validate_plan(&plan)?;
+        }
+        XtaskCommand::AbCheck { base, head, sample } => {
+            if !ab_check::ab_check(&base, &head, &sample)? {
+                std::process::exit(1);
+            }
+        }
+        XtaskCommand::LiveCheck { only, keep } => {
+            let agr = live_check::build_agr()?;
+            let clean = live_check::run(live_check::LiveArgs { only, keep }, &agr)
+                .map_err(anyhow::Error::msg)?;
+            if !clean {
+                std::process::exit(1);
+            }
         }
         XtaskCommand::CoordinatePlan { plan } => {
             workflow::plan::coordinate_plan(&plan)?;

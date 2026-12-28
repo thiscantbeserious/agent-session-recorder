@@ -10,7 +10,7 @@
 //! - X: Erase Characters
 
 use super::super::performer::TerminalPerformer;
-use super::super::types::Cell;
+use super::super::types::{Cell, ScreenEvent};
 
 impl TerminalPerformer<'_> {
     /// Handle Erase in Display (CSI J).
@@ -21,7 +21,11 @@ impl TerminalPerformer<'_> {
         match mode {
             0 => self.erase_to_eos(),
             1 => self.erase_from_sos(),
-            2 | 3 => self.clear_screen(),
+            2 => self.clear_screen(),
+            3 => {
+                self.emit(ScreenEvent::ScrollbackCleared);
+                self.clear_screen();
+            }
             _ => {}
         }
     }
