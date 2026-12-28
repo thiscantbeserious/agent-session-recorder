@@ -10,7 +10,7 @@ fewer is BYTECHECK VOID (exit 3), the missing recordings are listed. A run that 
 VOID too, never an EQUAL. Exit 1 on a difference, 3 on VOID, 0 otherwise.
 Recordings are read from AGR_BYTECHECK_REC, default ~/recorded_agent_sessions/claude/.
 """
-import concurrent.futures as cf, hashlib, json, os, subprocess, sys, tempfile
+import concurrent.futures as cf, glob, hashlib, json, os, subprocess, sys, tempfile
 
 
 def digest(path):
@@ -31,7 +31,10 @@ def run(binary, rec, outdir, tag, i, mode):
         env['AGR_CHECK_COVERAGE'] = files[2] + '.cov'
     r = subprocess.run([binary, 'transcript', rec, '-o', files[0], '--debug-unshown', files[1]],
                        capture_output=True, env=env, timeout=900)
-    return r.returncode, [digest(f) for f in files]
+    out = r.returncode, [digest(f) for f in files]
+    for f in glob.glob(glob.escape(files[2]) + '.cov*'):   # coverage side files (.cov, .cov.entries) are not compared, do not leave them behind
+        os.remove(f)
+    return out
 
 
 def check(base_bin, new_bin, pairs, outdir, rec_dir=None):
@@ -88,6 +91,7 @@ def self_test():
         same = fake('same', 'echo one > "$4"; echo u > "$6"\n')
         other = fake('other', 'echo two > "$4"; echo u > "$6"\n')
         nothing = fake('nothing', 'exit 1\n')
+        covw = fake('covw', 'echo one > "$4"; echo u > "$6"; echo c > "$AGR_CHECK_COVERAGE"; echo e > "$AGR_CHECK_COVERAGE.entries"\n')
         pairs = f'{d}/pairs.json'
         json.dump([['a.cast', None], ['b.cast', None]], open(pairs, 'w'))
         lines, bad, both, _ = check(same, same, pairs, f'{d}/o1', rec_dir=d + '/')
@@ -95,6 +99,10 @@ def self_test():
         assert main([same, same, pairs, f'{d}/o5', '2', '-']) == 0 and main([same, other, pairs, f'{d}/o6', '2', '-']) == 1
         assert main([same, same, pairs, f'{d}/o8', '2', 'b.cast']) == 3, 'a named skip that wrote a turns file is VOID'
         assert main([same, same, pairs, f'{d}/o7', '3', '-']) == 3, 'fewer casts than expected is VOID'
+        check(covw, covw, pairs, f'{d}/o9', rec_dir=d + '/')
+        assert not glob.glob(f'{d}/o9/*.cov*'), 'coverage side files are removed after the run'
+        check(covw, covw, pairs, f'{d}/odd[1]', rec_dir=d + '/')
+        assert not glob.glob(glob.escape(f'{d}/odd[1]') + '/*.cov*'), 'also in a folder with a glob character'
         lines, bad, both, _ = check(same, other, pairs, f'{d}/o2', rec_dir=d + '/')
         assert bad == 4 and len(both) == 2, (bad, both)
         lines, bad, both, _ = check(nothing, nothing, pairs, f'{d}/o3', rec_dir=d + '/')
