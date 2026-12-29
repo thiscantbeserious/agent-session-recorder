@@ -97,32 +97,33 @@ fn guard_coverage(
     output: Option<&str>,
     check: &[String],
     unshown: Option<&str>,
+    what: &str,
 ) -> Result<(), String> {
     let shown = path.display();
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!(
-            "refusing to write the coverage through a symlink {shown}"
+            "refusing to write the {what} through a symlink {shown}"
         ));
     }
     let same = |other: &Path| same_file(path, other) || same_inode(path, other);
     if same(input) {
         return Err(format!(
-            "refusing to write the coverage over the recording {shown}"
+            "refusing to write the {what} over the recording {shown}"
         ));
     }
     if output.is_some_and(|out| same(Path::new(out))) {
         return Err(format!(
-            "refusing to write the coverage over the output {shown}"
+            "refusing to write the {what} over the output {shown}"
         ));
     }
     if check.iter().any(|t| same(Path::new(t))) {
         return Err(format!(
-            "refusing to write the coverage over the transcript {shown}"
+            "refusing to write the {what} over the transcript {shown}"
         ));
     }
     if unshown.is_some_and(|u| same(Path::new(u))) {
         return Err(format!(
-            "refusing to write the coverage over the debug listing {shown}"
+            "refusing to write the {what} over the debug listing {shown}"
         ));
     }
     Ok(())
@@ -158,14 +159,25 @@ fn run(
     }
     let coverage = std::env::var_os("AGR_CHECK_COVERAGE").map(std::path::PathBuf::from);
     if let Some(path) = &coverage {
-        guard_coverage(path, &input, output, check, unshown)?;
+        guard_coverage(path, &input, output, check, unshown, "coverage")?;
     }
     let drops = std::env::var_os("AGR_UNSHOWN_DROPS").map(std::path::PathBuf::from);
     if let Some(path) = &drops {
-        guard_coverage(path, &input, output, check, unshown)?;
+        guard_coverage(path, &input, output, check, unshown, "coverage")?;
         if coverage.as_deref() == Some(path.as_path()) {
             return Err(format!(
                 "refusing to write the drop times over the coverage {}",
+                path.display()
+            ));
+        }
+    }
+    // The entries file sits next to the coverage file, under the same guards on its own path.
+    let entries = coverage.as_deref().map(entries_path);
+    if let Some(path) = &entries {
+        guard_coverage(path, &input, output, check, unshown, "entries")?;
+        if drops.as_deref().is_some_and(|d| same_file(d, path)) {
+            return Err(format!(
+                "refusing to write the entries over the drop times {}",
                 path.display()
             ));
         }
@@ -180,6 +192,9 @@ fn run(
         None => std::io::stdout()
             .write_all(&bytes)
             .map_err(|e| e.to_string())?,
+    }
+    if let Some(path) = &entries {
+        write_entries(&converted.entries, path)?;
     }
     if let Some(path) = unshown {
         write_unshown(&converted.report.unshown_texts, path)?;
@@ -196,6 +211,24 @@ fn run(
         Some(text) => run_check(&converted, &text, coverage.as_deref()),
         None => Ok(()),
     }
+}
+
+/// The entries file of the coverage file: its name with `.entries` appended.
+fn entries_path(coverage: &Path) -> std::path::PathBuf {
+    let mut name = coverage.as_os_str().to_owned();
+    name.push(".entries");
+    name.into()
+}
+
+/// One JSON line per output entry of the final output: seq, role, time, the running-version mark
+/// and the window block (`Entry::block`, the owner's for a fated gap), `null` without one.
+fn write_entries(entries: &[agr::transcript::Entry], path: &Path) -> Result<(), String> {
+    let mut out = String::new();
+    for e in entries {
+        let line = serde_json::json!({"entry": e.seq(), "role": e.role(), "time": e.time_ms() as f64 / 1000.0, "running": e.is_running_version(), "block": e.block()});
+        out.push_str(&format!("{line}\n"));
+    }
+    std::fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// The debug listing: one JSON line per distinct text shown nowhere, with its rule.

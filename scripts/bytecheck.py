@@ -81,6 +81,7 @@ def main(argv):
 
 def self_test():
     """Fake binaries in a temp dir: equal output, a difference, a binary that writes nothing."""
+    here = set(os.listdir('.'))
     with tempfile.TemporaryDirectory() as d:
         def fake(name, body):
             p = f'{d}/{name}'
@@ -91,7 +92,7 @@ def self_test():
         same = fake('same', 'echo one > "$4"; echo u > "$6"\n')
         other = fake('other', 'echo two > "$4"; echo u > "$6"\n')
         nothing = fake('nothing', 'exit 1\n')
-        covw = fake('covw', 'echo one > "$4"; echo u > "$6"; echo c > "$AGR_CHECK_COVERAGE"; echo e > "$AGR_CHECK_COVERAGE.entries"\n')
+        covw = fake('covw', 'echo one > "$4"; echo u > "$6"; if [ -n "$AGR_CHECK_COVERAGE" ]; then echo c > "$AGR_CHECK_COVERAGE"; echo e > "$AGR_CHECK_COVERAGE.entries"; fi\n')
         pairs = f'{d}/pairs.json'
         json.dump([['a.cast', None], ['b.cast', None]], open(pairs, 'w'))
         lines, bad, both, _ = check(same, same, pairs, f'{d}/o1', rec_dir=d + '/')
@@ -110,6 +111,7 @@ def self_test():
         assert not any('\tEQUAL\t' in l for l in lines if l.startswith(('paired', 'unpaired'))), 'ABSENT/ABSENT is never EQUAL'
         assert bad == 4, bad
         assert main([nothing, nothing, pairs, f'{d}/o4', '1', '-']) == 3, 'a run that wrote nothing is VOID'
+    assert set(os.listdir('.')) == here, 'the self-test leaves no file in the folder it runs from'
     print('bytecheck self-test ok')
 
 

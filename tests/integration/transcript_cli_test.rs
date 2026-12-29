@@ -889,3 +889,239 @@ fn coverage_refuses_a_symlink_and_a_hard_link_to_a_file_it_must_not_touch() {
     );
     assert_eq!((sha(&file), sha(&transcript)), before);
 }
+
+/// The entries file `AGR_CHECK_COVERAGE` names, one record per output entry (R.10.1 part 1b).
+fn entries_of(coverage: &Path) -> PathBuf {
+    let mut name = coverage.as_os_str().to_owned();
+    name.push(".entries");
+    PathBuf::from(name)
+}
+
+#[test]
+fn the_entries_file_holds_one_record_per_output_entry_with_its_block() {
+    let dir = TempDir::new().unwrap();
+    let file = fullscreen_cast().write(dir.path(), "in.cast");
+    let out = dir.path().join("turns.jsonl");
+    let side = dir.path().join("coverage.jsonl");
+    let run = agr_coverage(
+        dir.path(),
+        &[file.to_str().unwrap(), "--output", out.to_str().unwrap()],
+        &side,
+    );
+    assert_eq!(run.code(), 0, "{}", run.stderr());
+    let turns: Vec<serde_json::Value> = std::fs::read_to_string(&out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(entries_of(&side))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(records.len(), turns.len(), "{records:?}");
+    for (i, (r, t)) in records.iter().zip(&turns).enumerate() {
+        assert_eq!(r["entry"], i, "{r}");
+        assert_eq!(r["entry"], t["seq"], "{r}");
+        assert_eq!(r["role"], t["role"], "{r}");
+        assert_eq!(r["time"], t["time"], "{r}");
+        assert!(r["running"].is_boolean(), "{r}");
+        assert!(r.get("block").is_some(), "{r}");
+    }
+    assert!(records.iter().any(|r| r["block"].is_u64()), "{records:?}");
+}
+
+#[test]
+fn the_entries_file_is_written_without_a_check_and_not_without_the_variable() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let side = dir.path().join("coverage.jsonl");
+    let plain = agr(dir.path(), &[file.to_str().unwrap()]);
+    assert_eq!(plain.code(), 0, "{}", plain.stderr());
+    assert!(!entries_of(&side).exists());
+    let with = agr_coverage(dir.path(), &[file.to_str().unwrap()], &side);
+    assert_eq!(with.code(), 0, "{}", with.stderr());
+    assert_eq!(plain.stdout(), with.stdout());
+    assert!(entries_of(&side).exists());
+    assert!(!side.exists(), "the coverage file needs a check");
+}
+
+#[test]
+fn the_entries_file_refuses_the_output_and_a_symlink() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let side = dir.path().join("x");
+    let out = entries_of(&side);
+    std::fs::write(&out, "keep me\n").unwrap();
+    let before = sha(&out);
+    let over = agr_coverage(
+        dir.path(),
+        &[file.to_str().unwrap(), "--output", out.to_str().unwrap()],
+        &side,
+    );
+    assert_eq!(over.code(), 1);
+    assert_eq!(
+        over.stderr(),
+        format!(
+            "refusing to write the entries over the output {}\n",
+            out.display()
+        )
+    );
+    assert_eq!(sha(&out), before);
+    #[cfg(unix)]
+    {
+        let keep = dir.path().join("keep.txt");
+        std::fs::write(&keep, "keep me\n").unwrap();
+        let kept = sha(&keep);
+        let side = dir.path().join("y");
+        std::os::unix::fs::symlink(&keep, entries_of(&side)).unwrap();
+        let through = agr_coverage(dir.path(), &[file.to_str().unwrap()], &side);
+        assert_eq!(through.code(), 1);
+        assert!(
+            through
+                .stderr()
+                .starts_with("refusing to write the entries through a symlink"),
+            "{}",
+            through.stderr()
+        );
+        assert_eq!(sha(&keep), kept);
+    }
+}
+
+#[test]
+fn the_entries_file_refuses_the_recording() {
+    let dir = TempDir::new().unwrap();
+    let cast = inline_cast().write(dir.path(), "in.cast");
+    let side = dir.path().join("x");
+    let file = entries_of(&side);
+    std::fs::copy(&cast, &file).unwrap();
+    let before = sha(&file);
+    let run = agr_coverage(dir.path(), &[file.to_str().unwrap()], &side);
+    assert_eq!(run.code(), 1);
+    // The odd extension adds a warning line first.
+    assert!(
+        run.stderr().ends_with(&format!(
+            "refusing to write the entries over the recording {}\n",
+            file.display()
+        )),
+        "{}",
+        run.stderr()
+    );
+    assert_eq!(sha(&file), before);
+}
+
+#[test]
+fn the_entries_file_is_written_together_with_a_check_and_the_coverage_file() {
+    let dir = TempDir::new().unwrap();
+    let file = fullscreen_cast().write(dir.path(), "in.cast");
+    let transcript = transcript_for(dir.path(), "Three files.");
+    let out = dir.path().join("turns.jsonl");
+    let side = dir.path().join("coverage.jsonl");
+    let args = [
+        file.to_str().unwrap(),
+        "--check",
+        transcript.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+    ];
+    let plain = agr(dir.path(), &args);
+    let plain_turns = std::fs::read(&out).unwrap();
+    let with = agr_coverage(dir.path(), &args, &side);
+    assert_eq!(plain.code(), with.code(), "{}", with.stderr());
+    assert_eq!(
+        plain.stderr(),
+        with.stderr(),
+        "the printed report stays equal"
+    );
+    assert_eq!(std::fs::read(&out).unwrap(), plain_turns);
+    assert!(side.exists(), "the coverage file is written with a check");
+    let turns = std::fs::read_to_string(&out).unwrap().lines().count();
+    let records = std::fs::read_to_string(entries_of(&side)).unwrap();
+    assert_eq!(records.lines().count(), turns, "{records}");
+}
+
+/// `agr transcript` with `AGR_CHECK_COVERAGE` and `AGR_UNSHOWN_DROPS` set.
+fn agr_coverage_drops(home: &Path, args: &[&str], coverage: &Path, drops: &Path) -> Run {
+    let out = Command::new(env!("CARGO_BIN_EXE_agr"))
+        .arg("transcript")
+        .args(args)
+        .env("NO_COLOR", "1")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("AGR_CHECK_COVERAGE", coverage)
+        .env("AGR_UNSHOWN_DROPS", drops)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    Run { out }
+}
+
+#[test]
+fn the_entries_file_refuses_a_transcript_the_debug_listing_and_the_drop_times() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let transcript = transcript_for(dir.path(), "Three files.");
+    let side = dir.path().join("x");
+    let target = entries_of(&side);
+    let refused = |run: &Run, what: &str| {
+        assert_eq!(run.code(), 1, "{}", run.stderr());
+        assert!(
+            run.stderr().ends_with(&format!(
+                "refusing to write the entries over the {what} {}\n",
+                target.display()
+            )),
+            "{}",
+            run.stderr()
+        );
+    };
+    // A transcript that sits where the entries file goes.
+    std::fs::copy(&transcript, &target).unwrap();
+    let before = sha(&target);
+    let run = agr_coverage(
+        dir.path(),
+        &[file.to_str().unwrap(), "--check", target.to_str().unwrap()],
+        &side,
+    );
+    refused(&run, "transcript");
+    assert_eq!(sha(&target), before);
+    // The debug listing named like the entries file.
+    std::fs::write(&target, "keep me\n").unwrap();
+    let before = sha(&target);
+    let run = agr_coverage(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--debug-unshown",
+            target.to_str().unwrap(),
+        ],
+        &side,
+    );
+    refused(&run, "debug listing");
+    assert_eq!(sha(&target), before);
+    // The drop times named like the entries file.
+    let run = agr_coverage_drops(dir.path(), &[file.to_str().unwrap()], &side, &target);
+    refused(&run, "drop times");
+    assert_eq!(sha(&target), before);
+    // The drop times file is another path to the entries file: a hard link and a symlink.
+    #[cfg(unix)]
+    {
+        let hard = dir.path().join("hard.drops");
+        std::fs::hard_link(&target, &hard).unwrap();
+        let run = agr_coverage_drops(dir.path(), &[file.to_str().unwrap()], &side, &hard);
+        refused(&run, "drop times");
+        assert_eq!(sha(&target), before);
+        let link = dir.path().join("link.drops");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let run = agr_coverage_drops(dir.path(), &[file.to_str().unwrap()], &side, &link);
+        assert_eq!(run.code(), 1, "{}", run.stderr());
+        assert!(
+            run.stderr().ends_with(&format!(
+                "refusing to write the coverage through a symlink {}\n",
+                link.display()
+            )),
+            "{}",
+            run.stderr()
+        );
+        assert_eq!(sha(&target), before);
+    }
+}
