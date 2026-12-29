@@ -9,7 +9,7 @@ use super::check_tool::{
 };
 use super::check_words::{holds_whole, is_answer_run, is_run, Drawn};
 use super::transcript::{collapse, read_with_sessions, words, Item};
-use crate::transcript::{CheckReport, Entry, GapReason, Role};
+use crate::transcript::{CheckReport, Entry, GapReason, LineIds, Role};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -168,6 +168,22 @@ struct Matcher<'a> {
 }
 
 /// Where an entry stands in the output.
+/// The printed line of a problem about `entry`.
+fn problem_text(what: &str, entry: &Entry) -> String {
+    let head: String = entry.text().unwrap_or_default().chars().take(400).collect();
+    let head = head.replace('\n', " ");
+    format!("{what}: {:?} {head} {}", entry.role(), at_entry(entry))
+}
+
+/// Where a line about `entry` comes from: its output entry and window block.
+fn ids_of(entry: &Entry) -> LineIds {
+    LineIds {
+        entry: Some(entry.seq()),
+        block: entry.block(),
+        ..LineIds::default()
+    }
+}
+
 fn at_entry(entry: &Entry) -> String {
     format!("[seq {}, {}]", entry.seq(), secs(entry.time_ms() as i64))
 }
@@ -412,22 +428,42 @@ impl<'a> Matcher<'a> {
             .all(|c| ts_of(&self.items[c.at]) < self.start_ms)
     }
 
+    /// The only writers of `report.problems` and `report.listed`: the line and where it comes
+    /// from go in together, so the ids of one line can never shift onto another.
+    fn push_problem(&mut self, text: String, ids: LineIds) {
+        self.report.problems.push(text);
+        self.report.line_ids.push(LineIds {
+            problem: true,
+            ..ids
+        });
+    }
+
+    fn push_listed(&mut self, text: String, ids: LineIds) {
+        self.report.listed.push(text);
+        self.report.line_ids.push(LineIds {
+            problem: false,
+            ..ids
+        });
+    }
+
     fn problem(&mut self, what: &str, entry: &Entry) {
-        let head: String = entry.text().unwrap_or_default().chars().take(400).collect();
-        let head = head.replace('\n', " ");
-        self.report.problems.push(format!(
-            "{what}: {:?} {head} {}",
-            entry.role(),
-            at_entry(entry)
-        ));
+        self.push_problem(problem_text(what, entry), ids_of(entry));
+    }
+
+    /// `problem` for a gap that copies a turn: the record also names the turn that holds the item.
+    fn problem_held(&mut self, what: &str, entry: &Entry, held: usize) {
+        let ids = LineIds {
+            turn_entry: self.placed.get(&held).map(|p| p.0),
+            turn_block: self.placed_block.get(&held).copied(),
+            ..ids_of(entry)
+        };
+        self.push_problem(problem_text(what, entry), ids);
     }
 
     /// One line of a count-only bucket of the check line, so the gate can list it per occurrence.
-    fn list(&mut self, bucket: &str, who: &str, head: &str, pos: String) {
+    fn list(&mut self, bucket: &str, who: &str, head: &str, pos: String, ids: LineIds) {
         let head: String = collapse(head).chars().take(70).collect();
-        self.report
-            .listed
-            .push(format!("listed: {bucket}: {who} {head} {pos}"));
+        self.push_listed(format!("listed: {bucket}: {who} {head} {pos}"), ids);
     }
 
     /// `list` for the entry that made the count move.
@@ -437,6 +473,7 @@ impl<'a> Matcher<'a> {
             &format!("{:?}", entry.role()),
             entry.text().unwrap_or_default(),
             at_entry(entry),
+            ids_of(entry),
         );
     }
 
@@ -444,7 +481,14 @@ impl<'a> Matcher<'a> {
     fn list_each(&mut self, bucket: &str, entry: &Entry, gaps: &[GapText]) {
         for g in gaps {
             let who = format!("{:?}", entry.role());
-            self.list(bucket, &who, &g.text, at_entry(entry));
+            let ids = LineIds {
+                entry: Some(g.seq),
+                block: g.block,
+                turn_entry: Some(entry.seq()),
+                turn_block: entry.block(),
+                ..LineIds::default()
+            };
+            self.list(bucket, &who, &g.text, at_entry(entry), ids);
         }
     }
 
@@ -516,9 +560,10 @@ impl<'a> Matcher<'a> {
                 } else {
                     self.report.missing_flags += 1;
                 }
-                self.report.problems.push(format!(
-                    "ambiguous flag, an old and a new window fit ({which}): {head}"
-                ));
+                self.push_problem(
+                    format!("ambiguous flag, an old and a new window fit ({which}): {head}"),
+                    LineIds::default(),
+                );
             }
         }
     }
@@ -614,25 +659,39 @@ impl<'a> Matcher<'a> {
     /// what contradicts it: holds past the floor of the upper end, a lower end above the upper.
     fn end_note(&mut self) {
         let (end, by) = self.end();
-        let s = |ms: i64| (ms - self.start_ms) as f64 / 1000.0;
-        for (&at, &(seq, _)) in &self.placed {
+        let start_ms = self.start_ms;
+        let s = |ms: i64| (ms - start_ms) as f64 / 1000.0;
+        let placed: Vec<(usize, u64)> = self.placed.iter().map(|(&a, &(q, _))| (a, q)).collect();
+        for (at, seq) in placed {
             let stamp = ts_of(&self.items[at]);
             let held = self.turn_paired.contains(&at) || self.gap_paired.contains(&at);
             if let (true, true, Some(upper)) = (held, end.past_floor(stamp), end.upper) {
                 self.report.held_after_file_end += 1;
-                self.report.listed.push(format!(
-                    "listed: held-after-file-end: item {at} held at seq {seq}, margin {:.3} s",
-                    (stamp - upper) as f64 / 1000.0
-                ));
+                let ids = LineIds {
+                    entry: Some(seq),
+                    block: self.placed_block.get(&at).copied(),
+                    item: Some(at),
+                    ..LineIds::default()
+                };
+                self.push_listed(
+                    format!(
+                        "listed: held-after-file-end: item {at} held at seq {seq}, margin {:.3} s",
+                        (stamp - upper) as f64 / 1000.0
+                    ),
+                    ids,
+                );
             }
         }
         if let Some(upper) = end.upper.filter(|u| *u < end.lower) {
             self.report.end_contradiction = 1;
-            self.report.listed.push(format!(
-                "listed: end-contradiction: lower {:.3} s above upper {:.3} s",
-                s(end.lower),
-                s(upper)
-            ));
+            self.push_listed(
+                format!(
+                    "listed: end-contradiction: lower {:.3} s above upper {:.3} s",
+                    s(end.lower),
+                    s(upper)
+                ),
+                LineIds::default(),
+            );
         }
         self.report.end_note = Some(if end.proven {
             let source = if self.mark { "mark" } else { "span" };
@@ -848,7 +907,14 @@ impl<'a> Matcher<'a> {
                     self.report.queued_preview_gaps += 1;
                     // The row names the gap itself, the proof that it came before its turn.
                     let head = format!("gap seq {} {}: {}", g.seq, secs(g.time_ms as i64), g.text);
-                    self.list("queued-preview-gaps", "User", &head, at_entry(entry));
+                    let ids = LineIds {
+                        entry: Some(g.seq),
+                        block: g.block,
+                        turn_entry: Some(entry.seq()),
+                        turn_block: entry.block(),
+                        ..LineIds::default()
+                    };
+                    self.list("queued-preview-gaps", "User", &head, at_entry(entry), ids);
                 }
                 _ => {
                     self.report.duplicates += 1;
@@ -886,13 +952,19 @@ impl<'a> Matcher<'a> {
         open.sort_unstable();
         for item in open {
             let pos = self.after(item);
-            let copies: Vec<String> = self.gap_texts[&item][1..]
+            let copies: Vec<(String, u64, Option<u64>)> = self.gap_texts[&item][1..]
                 .iter()
-                .map(|g| g.text.clone())
+                .map(|g| (g.text.clone(), g.seq, g.block))
                 .collect();
-            for text in copies {
+            for (text, entry, block) in copies {
                 self.report.gap_copies_no_turn += 1;
-                self.list("gap-copies-no-turn", "Gap", &text, pos.clone());
+                let ids = LineIds {
+                    entry: Some(entry),
+                    block,
+                    item: Some(item),
+                    ..LineIds::default()
+                };
+                self.list("gap-copies-no-turn", "Gap", &text, pos.clone(), ids);
             }
         }
     }
@@ -912,7 +984,14 @@ impl<'a> Matcher<'a> {
         for item in open {
             let pos = self.after(item);
             let text = self.gap_texts[&item][0].text.clone();
-            self.list("queued-preview-found", "Gap", &text, pos);
+            let first = &self.gap_texts[&item][0];
+            let ids = LineIds {
+                entry: Some(first.seq),
+                block: first.block,
+                item: Some(item),
+                ..LineIds::default()
+            };
+            self.list("queued-preview-found", "Gap", &text, pos, ids);
         }
     }
 
@@ -970,9 +1049,9 @@ impl<'a> Matcher<'a> {
         };
         let picked = c.at;
         let c = self.in_order(c, &cands);
-        if c.used.iter().any(|u| self.turn_paired.contains(u)) {
+        if let Some(held) = c.used.iter().find(|u| self.turn_paired.contains(u)) {
             self.report.duplicates += 1;
-            self.problem("gap duplicates a turn", entry);
+            self.problem_held("gap duplicates a turn", entry, *held);
         } else {
             if c.at != picked {
                 self.report.continued_repeat += 1;
@@ -991,6 +1070,7 @@ impl<'a> Matcher<'a> {
             }
             for u in &c.used {
                 self.gap_texts.entry(*u).or_default().push(GapText {
+                    block: entry.block(),
                     text: collapse(entry.text().unwrap_or_default()),
                     preview: entry.is_queue_preview(),
                     position_only: entry.is_position_only(),
@@ -1031,11 +1111,16 @@ impl<'a> Matcher<'a> {
                 .collect();
             if !left.is_empty() {
                 self.report.wrong += 1;
-                self.report.problems.push(format!(
+                let text = format!(
                     "group rows leave calls of their run uncovered: {} {}",
                     left.join(", "),
                     self.after(open[0])
-                ));
+                );
+                let ids = LineIds {
+                    item: Some(open[0]),
+                    ..LineIds::default()
+                };
+                self.push_problem(text, ids);
             }
         }
     }
@@ -1069,8 +1154,20 @@ impl<'a> Matcher<'a> {
         let pos = |at: usize| self.after(at);
         let found = missing(self.items, &covered, &folded, &self.span(), &ts_of, &pos);
         self.report.missing += found.lines.len() as u64;
-        self.report.problems.extend(found.lines);
-        self.report.listed.extend(found.listed);
+        for (text, at) in found.lines {
+            let ids = LineIds {
+                item: Some(at),
+                ..LineIds::default()
+            };
+            self.push_problem(text, ids);
+        }
+        for (text, at) in found.listed {
+            let ids = LineIds {
+                item: Some(at),
+                ..LineIds::default()
+            };
+            self.push_listed(text, ids);
+        }
         self.report.missing_excluded = found.excluded;
         self.report.pre_start_unproven = found.unproven;
         self.report.after_recording_unproven = found.after_unproven;
@@ -1104,10 +1201,15 @@ impl<'a> Matcher<'a> {
             if past > 0 {
                 state += &format!(", stamp after end, margin {:.3}", past as f64 / 1000.0);
             }
-            self.report.listed.push(format!(
+            let text = format!(
                 "listed: refused-before-session: {line} [{state}] {}",
                 self.after(at)
-            ));
+            );
+            let ids = LineIds {
+                item: Some(at),
+                ..LineIds::default()
+            };
+            self.push_listed(text, ids);
         }
         self.report.refused_before_session = refused.len() as u64;
     }
@@ -1190,6 +1292,8 @@ impl<'a> Matcher<'a> {
 /// An unclassified gap that paired a call: its text and the marks the converter set on it.
 #[derive(Clone)]
 struct GapText {
+    /// The gap's window block, its output entry is `seq`.
+    block: Option<u64>,
     text: String,
     preview: bool,
     /// The converter took the gap for a queued message by its position alone (decision 48).
@@ -1355,12 +1459,21 @@ pub fn check_against_clock(
     if m.resume_pending {
         m.report.wrong += 1;
         let at = std::mem::take(&mut m.resume_at);
-        m.report.problems.push(format!(
-            "end of run, /resume was not followed by a turn: {at}"
-        ));
+        m.push_problem(
+            format!("end of run, /resume was not followed by a turn: {at}"),
+            LineIds::default(),
+        );
     }
     m.totals();
     m.coverage();
+    let (problems, listed) = (m.report.problems.len(), m.report.listed.len());
+    let problem_ids = m.report.line_ids.iter().filter(|l| l.problem).count();
+    if problem_ids != problems || m.report.line_ids.len() - problem_ids != listed {
+        return Err(format!(
+            "check line ids out of step: {problem_ids} of {problems} problems, {} of {listed} listed",
+            m.report.line_ids.len() - problem_ids
+        ));
+    }
     m.report.sessions = sessions(&read.starts, &read.session_start, start_ms);
     Ok(m.report)
 }

@@ -6,10 +6,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// What `missing` found and what it left out, per reason.
 pub(super) struct Found {
-    pub lines: Vec<String>,
+    /// The printed lines with the transcript item each is about.
+    pub lines: Vec<(String, usize)>,
     pub excluded: BTreeMap<&'static str, u64>,
     /// One line per excluded or unproven item, for the gate listing.
-    pub listed: Vec<String>,
+    pub listed: Vec<(String, usize)>,
     /// Pre-start items the screen does not prove were drawn: not in `lines`, counted on their own.
     pub unproven: u64,
     /// Items past the lower end of a clamped recording, counted on their own.
@@ -274,47 +275,50 @@ pub(super) fn missing(
         let key = match fate {
             None => continue,
             Some(Fate::Missing { pre_start: false }) => {
-                found.lines.push(format!("{line} {}", pos(at)));
+                found.lines.push((format!("{line} {}", pos(at)), at));
                 continue;
             }
             Some(Fate::Missing { pre_start: true }) => {
-                found.lines.push(format!("{line} {}", pos(at)));
+                found.lines.push((format!("{line} {}", pos(at)), at));
                 "counted-proven-on-screen"
             }
             Some(Fate::SharedHead { first: true, n }) => {
                 found
                     .lines
-                    .push(format!("{line} (1 of {n} with this head) {}", pos(at)));
+                    .push((format!("{line} (1 of {n} with this head) {}", pos(at)), at));
                 "counted-proven-on-screen"
             }
             Some(Fate::PreStartUnproven | Fate::SharedHead { first: false, .. }) => {
                 found.unproven += 1;
-                found.listed.push(
+                found.listed.push((
                     format!("listed: pre-start-unproven: {}", &line["missing: ".len()..])
                         + &format!(" {}", pos(at)),
-                );
+                    at,
+                ));
                 continue;
             }
             Some(Fate::AfterRecordingUnproven) => {
                 found.after_unproven += 1;
-                found.listed.push(
+                found.listed.push((
                     format!(
                         "listed: after-recording-unproven: {}",
                         &line["missing: ".len()..]
                     ) + &format!(" {}", pos(at)),
-                );
+                    at,
+                ));
                 continue;
             }
             Some(Fate::NeverDrawn) => "never-drawn",
             Some(Fate::GroupRun) => "group-run",
             Some(Fate::AfterRecording) => "after-recording",
         };
-        found.listed.push(
+        found.listed.push((
             format!(
                 "listed: missing-left-out/{key}: {}",
                 &line["missing: ".len()..]
             ) + &format!(" {}", pos(at)),
-        );
+            at,
+        ));
         *found.excluded.entry(key).or_default() += 1;
     }
     found

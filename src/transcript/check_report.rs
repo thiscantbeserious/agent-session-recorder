@@ -3,6 +3,20 @@
 use std::collections::BTreeMap;
 
 /// What the check found. `ok` is false for any wrong turn, duplicate, stale running tool or flag.
+/// The window block and the output entry a printed check line is about, and the transcript item
+/// it comes from where it has one. `entry` and `block` are the gap's for a line that names a gap
+/// at the position of the turn that took it, that turn is `turn_entry` and `turn_block`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LineIds {
+    /// `problems` when true, else `listed`.
+    pub problem: bool,
+    pub entry: Option<u64>,
+    pub block: Option<u64>,
+    pub turn_entry: Option<u64>,
+    pub turn_block: Option<u64>,
+    pub item: Option<usize>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckReport {
     /// Matched out of the transcript total.
@@ -71,6 +85,10 @@ pub struct CheckReport {
     /// One line per occurrence of a count-only bucket of the check line (`unverified`,
     /// `earlier-version-gaps`, `pre-start-unproven`, ...), with its position, for the gate listing.
     pub listed: Vec<String>,
+    /// Where each line of `problems` and `listed` comes from, in the order the lines were pushed
+    /// (R.10.1 part 1c). Pushed together with the line by the matcher, never edited alone. Read
+    /// only, the check result does not depend on it.
+    pub line_ids: Vec<LineIds>,
     /// `session start <id8> <secs>` per session of the transcript and the count of items without
     /// a session id (PLAN P1d), printed for the gate.
     pub sessions: Vec<String>,

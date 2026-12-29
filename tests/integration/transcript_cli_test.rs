@@ -1010,6 +1010,115 @@ fn the_entries_file_refuses_the_recording() {
     assert_eq!(sha(&file), before);
 }
 
+fn lines_of(coverage: &Path) -> PathBuf {
+    let mut name = coverage.as_os_str().to_owned();
+    name.push(".lines");
+    PathBuf::from(name)
+}
+
+#[test]
+fn the_lines_file_has_one_record_per_printed_problem_and_listed_line() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let transcript = transcript_for(dir.path(), "Nothing like it.");
+    let side = dir.path().join("coverage.jsonl");
+    let args = [
+        file.to_str().unwrap(),
+        "--check",
+        transcript.to_str().unwrap(),
+    ];
+    let plain = agr(dir.path(), &args);
+    let with = agr_coverage(dir.path(), &args, &side);
+    assert_eq!(with.code(), 1);
+    assert_eq!(
+        plain.stderr(),
+        with.stderr(),
+        "the printed lines stay equal"
+    );
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(lines_of(&side))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(!records.is_empty());
+    let printed = with.stderr();
+    for (i, r) in records.iter().enumerate() {
+        let text = r["text"].as_str().unwrap();
+        assert!(printed.lines().any(|l| l == text), "{r} not printed");
+        assert_eq!(
+            r["n"],
+            records[..i]
+                .iter()
+                .filter(|p| p["kind"] == r["kind"])
+                .count()
+        );
+        for key in ["entry", "block", "turn_entry", "turn_block", "item"] {
+            assert!(r.get(key).is_some(), "{r}");
+        }
+    }
+    assert!(records
+        .iter()
+        .any(|r| r["kind"] == "problem" && r["entry"].is_u64()));
+    assert!(!lines_of(&dir.path().join("none.jsonl")).exists());
+}
+
+#[test]
+fn the_lines_file_refuses_the_output_and_a_symlink() {
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let transcript = transcript_for(dir.path(), "Three files.");
+    let side = dir.path().join("x");
+    let out = lines_of(&side);
+    std::fs::write(&out, "keep me\n").unwrap();
+    let before = sha(&out);
+    let over = agr_coverage(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--check",
+            transcript.to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+        ],
+        &side,
+    );
+    assert_eq!(over.code(), 1);
+    assert_eq!(
+        over.stderr(),
+        format!(
+            "refusing to write the lines over the output {}\n",
+            out.display()
+        )
+    );
+    assert_eq!(sha(&out), before);
+    #[cfg(unix)]
+    {
+        let keep = dir.path().join("keep.txt");
+        std::fs::write(&keep, "keep me\n").unwrap();
+        let kept = sha(&keep);
+        let side = dir.path().join("y");
+        std::os::unix::fs::symlink(&keep, lines_of(&side)).unwrap();
+        let through = agr_coverage(
+            dir.path(),
+            &[
+                file.to_str().unwrap(),
+                "--check",
+                transcript.to_str().unwrap(),
+            ],
+            &side,
+        );
+        assert_eq!(through.code(), 1);
+        assert!(
+            through
+                .stderr()
+                .starts_with("refusing to write the lines through a symlink"),
+            "{}",
+            through.stderr()
+        );
+        assert_eq!(sha(&keep), kept);
+    }
+}
+
 #[test]
 fn the_entries_file_is_written_together_with_a_check_and_the_coverage_file() {
     let dir = TempDir::new().unwrap();

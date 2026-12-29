@@ -173,11 +173,15 @@ fn run(
     }
     // The entries file sits next to the coverage file, under the same guards on its own path.
     let entries = coverage.as_deref().map(entries_path);
-    if let Some(path) = &entries {
-        guard_coverage(path, &input, output, check, unshown, "entries")?;
+    for (path, what) in [
+        (entries.as_deref(), "entries"),
+        (coverage.as_deref().map(lines_path).as_deref(), "lines"),
+    ] {
+        let Some(path) = path else { continue };
+        guard_coverage(path, &input, output, check, unshown, what)?;
         if drops.as_deref().is_some_and(|d| same_file(d, path)) {
             return Err(format!(
-                "refusing to write the entries over the drop times {}",
+                "refusing to write the {what} over the drop times {}",
                 path.display()
             ));
         }
@@ -215,8 +219,17 @@ fn run(
 
 /// The entries file of the coverage file: its name with `.entries` appended.
 fn entries_path(coverage: &Path) -> std::path::PathBuf {
+    sibling(coverage, ".entries")
+}
+
+/// The lines file of the coverage file: its name with `.lines` appended.
+fn lines_path(coverage: &Path) -> std::path::PathBuf {
+    sibling(coverage, ".lines")
+}
+
+fn sibling(coverage: &Path, suffix: &str) -> std::path::PathBuf {
     let mut name = coverage.as_os_str().to_owned();
-    name.push(".entries");
+    name.push(suffix);
     name.into()
 }
 
@@ -226,6 +239,29 @@ fn write_entries(entries: &[agr::transcript::Entry], path: &Path) -> Result<(), 
     let mut out = String::new();
     for e in entries {
         let line = serde_json::json!({"entry": e.seq(), "role": e.role(), "time": e.time_ms() as f64 / 1000.0, "running": e.is_running_version(), "block": e.block()});
+        out.push_str(&format!("{line}\n"));
+    }
+    std::fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// One JSON line per printed problem and listed line, in the order they were pushed: its kind, its
+/// index within that kind, the printed text, and where it comes from (`entry` and `block` of the
+/// entry it is about, the gap's for a gap line at a turn's position with that turn as `turn_entry`
+/// and `turn_block`, `item` of the transcript item). `null` where a line has none.
+fn write_lines(report: &agr::transcript::CheckReport, path: &Path) -> Result<(), String> {
+    let (mut problems, mut listed) = (report.problems.iter(), report.listed.iter());
+    let (mut np, mut nl) = (0, 0);
+    let mut out = String::new();
+    for ids in &report.line_ids {
+        let (kind, n, text) = if ids.problem {
+            np += 1;
+            ("problem", np - 1, problems.next())
+        } else {
+            nl += 1;
+            ("listed", nl - 1, listed.next())
+        };
+        let text = text.ok_or("check line ids out of step with the printed lines")?;
+        let line = serde_json::json!({"kind": kind, "n": n, "text": text, "entry": ids.entry, "block": ids.block, "turn_entry": ids.turn_entry, "turn_block": ids.turn_block, "item": ids.item});
         out.push_str(&format!("{line}\n"));
     }
     std::fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
@@ -280,6 +316,7 @@ fn run_check(
     // For the loss gauge: where every item of the transcript is in the output.
     if let Some(path) = coverage {
         std::fs::write(path, report.coverage.join("\n")).map_err(|e| e.to_string())?;
+        write_lines(&report, &lines_path(path))?;
     }
     let lossy = &converted.report.lossy;
     if !lossy.is_empty() {

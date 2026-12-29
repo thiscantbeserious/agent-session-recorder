@@ -10,7 +10,7 @@ mod replay;
 mod report;
 
 pub use block::{Block, BlockKind, Parsed, Repeat, Row, RowAccount, ToolState};
-pub use check_report::CheckReport;
+pub use check_report::{CheckReport, LineIds};
 pub use entry::{ms_from_secs, write_jsonl, Entry, GapReason, PlainGap, Role, TurnRole};
 pub use ledger::{CallCount, CallKey, ChromeRule, Counts, DropLog, Finished, Ledger, Unshown};
 
