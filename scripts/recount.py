@@ -234,7 +234,16 @@ def totals(results):
     for k in ('after-recording-unproven', 'stale-running-unproven', 'held-after-file-end'):
         if (n := sum(num(r, k) for r in results)):
             out[k] = n
+    # A duplicate that moves into the listing counter nets 0 here and credits nothing (O1a), printed when above 0.
+    if (n := sum(num(r, 'gap-copies-no-turn') for r in results)):
+        out['gap-copies-no-turn'] = n
+        out['duplicates + gap-copies-no-turn'] = out['duplicates'] + n
     return dict(out, **{'unchecked-kind-before-session': unchecked}) if unchecked else out
+
+
+def _totals_selftest():
+    t = totals([dict(line='check: wrong 1 duplicates 3 missing 0 gap-copies-no-turn 2 continued-repeat 0')])
+    assert (t['duplicates'], t['gap-copies-no-turn'], t['duplicates + gap-copies-no-turn']) == (3, 2, 5), t
 
 
 def fate_totals(results):
@@ -317,6 +326,7 @@ def main():
     lower_priority()
     if a.selftest:
         _nice_selftest()
+        _totals_selftest()
         return self_test()
     if not (a.agr and a.pairs):
         ap.error('the binary and --pairs are required')

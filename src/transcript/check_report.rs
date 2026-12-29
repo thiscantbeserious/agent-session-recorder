@@ -55,6 +55,9 @@ pub struct CheckReport {
     /// Gaps paired with the repeat of a continued session instead of its earlier copy, by place
     /// (PLAN 8.5). Counted so no repeat the check takes stays silent.
     pub continued_repeat: u64,
+    /// Gap copies of an item that no turn took, beyond the first copy. They are no duplicate (a
+    /// gap alone is one drawing repeated) but they are counted, so `duplicates 0` hides none.
+    pub gap_copies_no_turn: u64,
     /// From the conversion: rows erased in place within 500 ms of being set (ADR 6.6.1).
     pub erased_unsettled: u64,
     /// From the conversion: settled rows overwritten with other text that shows nowhere else.
@@ -99,7 +102,7 @@ impl CheckReport {
     pub fn line(&self) -> String {
         let gap = |name: &str| self.gaps.get(name).copied().unwrap_or(0);
         format!(
-            "check: prompts {}/{} answers {}/{} tools {}/{} wrong {} duplicates {} stale-running {} gaps collapsed={} cut={} unseen={} unclassified={} redrawn={} redrawn-turns {} wrong-flags {} missing-flags {} missing {} after-recording-unproven {} stale-running-unproven {} held-after-file-end {} end-contradiction {} erased-unsettled {} overwritten-vanished {} unverified {} earlier-version-gaps {} queued-preview-gaps {} queued-preview-found {} pre-start-unproven {} answers-from-thinking {} continued-repeat {}",
+            "check: prompts {}/{} answers {}/{} tools {}/{} wrong {} duplicates {} stale-running {} gaps collapsed={} cut={} unseen={} unclassified={} redrawn={} redrawn-turns {} wrong-flags {} missing-flags {} missing {} after-recording-unproven {} stale-running-unproven {} held-after-file-end {} end-contradiction {} erased-unsettled {} overwritten-vanished {} unverified {} earlier-version-gaps {} queued-preview-gaps {} queued-preview-found {} pre-start-unproven {} answers-from-thinking {} gap-copies-no-turn {} continued-repeat {}",
             self.prompts.0, self.prompts.1, self.answers.0, self.answers.1, self.tools.0, self.tools.1,
             self.wrong, self.duplicates, self.stale_running,
             gap("collapsed"), gap("cut"), gap("unseen"), gap("unclassified"), gap("redrawn"),
@@ -108,7 +111,8 @@ impl CheckReport {
             self.held_after_file_end, self.end_contradiction,
             self.erased_unsettled, self.overwritten_vanished, self.unverified,
             self.earlier_version_gaps, self.queued_preview_gaps, self.queued_preview_found,
-            self.pre_start_unproven, self.answers_from_thinking, self.continued_repeat
+            self.pre_start_unproven, self.answers_from_thinking, self.gap_copies_no_turn,
+            self.continued_repeat
         )
     }
 }

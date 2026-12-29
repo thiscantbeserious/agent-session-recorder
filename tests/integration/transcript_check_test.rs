@@ -139,7 +139,7 @@ fn report_line_format() {
     let r = check(&entries, &lines);
     assert_eq!(
         r.line(),
-        "check: prompts 1/1 answers 1/1 tools 1/1 wrong 0 duplicates 0 stale-running 0 gaps collapsed=1 cut=0 unseen=0 unclassified=0 redrawn=0 redrawn-turns 0 wrong-flags 0 missing-flags 0 missing 0 after-recording-unproven 0 stale-running-unproven 0 held-after-file-end 0 end-contradiction 0 erased-unsettled 0 overwritten-vanished 0 unverified 0 earlier-version-gaps 0 queued-preview-gaps 0 queued-preview-found 0 pre-start-unproven 0 answers-from-thinking 0 continued-repeat 0"
+        "check: prompts 1/1 answers 1/1 tools 1/1 wrong 0 duplicates 0 stale-running 0 gaps collapsed=1 cut=0 unseen=0 unclassified=0 redrawn=0 redrawn-turns 0 wrong-flags 0 missing-flags 0 missing 0 after-recording-unproven 0 stale-running-unproven 0 held-after-file-end 0 end-contradiction 0 erased-unsettled 0 overwritten-vanished 0 unverified 0 earlier-version-gaps 0 queued-preview-gaps 0 queued-preview-found 0 pre-start-unproven 0 answers-from-thinking 0 gap-copies-no-turn 0 continued-repeat 0"
     );
 }
 
@@ -4150,4 +4150,262 @@ fn a_spend_limit_answer_behind_another_notice_or_a_typed_prompt_is_not_the_answe
         assistant_text(LIMIT, 5),
     ];
     assert_eq!(check(&[user("go"), tool(&row)], &with_call).wrong, 0);
+}
+
+// O1a: the gap duplicate count does not depend on the order of the gap and its turn. Every gap
+// entry whose item a turn or an earlier gap holds counts 1.
+
+#[test]
+fn two_equal_gaps_after_their_turn_are_two_duplicates() {
+    // Guard, passes on parent: each gap after its turn counts on its own.
+    let lines = [typed("go", 1), assistant_text("All checks pass.", 2)];
+    let r = check(
+        &[
+            user("go"),
+            answer("All checks pass."),
+            gap_text("All checks pass."),
+            gap_text("All checks pass."),
+        ],
+        &lines,
+    );
+    assert_eq!(r.duplicates, 2, "{:?}", r.problems);
+}
+
+#[test]
+fn two_equal_gaps_before_their_turn_are_two_duplicates() {
+    // RED: gaps_before counts once per turn, so two gap copies drawn before the turn were 1.
+    let lines = [typed("go", 1), assistant_text("All checks pass.", 2)];
+    let r = check(
+        &[
+            user("go"),
+            gap_text("All checks pass."),
+            gap_text("All checks pass."),
+            answer("All checks pass."),
+        ],
+        &lines,
+    );
+    assert_eq!(r.duplicates, 2, "{:?}", r.problems);
+}
+
+#[test]
+fn many_gap_copies_of_one_answer_before_its_turn_count_once_each() {
+    // RED, the shape of 0toag5m: 23 gap copies of one answer, then the turn.
+    let lines = [typed("go", 1), assistant_text("All checks pass.", 2)];
+    let mut entries = vec![user("go")];
+    entries.extend((0..23).map(|_| gap_text("All checks pass.")));
+    entries.push(answer("All checks pass."));
+    let r = check(&entries, &lines);
+    assert_eq!(r.duplicates, 23, "{:?}", r.problems);
+}
+
+#[test]
+fn one_gap_before_its_turn_is_one_duplicate() {
+    // Guard, passes on parent.
+    let lines = [typed("go", 1), assistant_text("All checks pass.", 2)];
+    let r = check(
+        &[
+            user("go"),
+            gap_text("All checks pass."),
+            answer("All checks pass."),
+        ],
+        &lines,
+    );
+    assert_eq!(r.duplicates, 1, "{:?}", r.problems);
+}
+
+#[test]
+fn two_equal_gaps_and_no_turn_stay_uncounted() {
+    // Guard, passes on parent (`duplicate_gaps_alone_pass`): gaps that no turn pairs are one
+    // drawing repeated, the first holds the answer and the copy counts nowhere.
+    let lines = [typed("go", 1), assistant_text("All checks pass.", 2)];
+    let r = check(
+        &[
+            user("go"),
+            gap_text("All checks pass."),
+            gap_text("All checks pass."),
+        ],
+        &lines,
+    );
+    assert_eq!(r.missing, 0, "{:?}", r.problems);
+    assert_eq!(r.duplicates, 0, "{:?}", r.problems);
+}
+
+#[test]
+fn an_equal_gap_for_each_of_two_equal_items_is_no_duplicate() {
+    // Guard (decision 48): two items with the same text, one gap each, each pairs its own item.
+    let lines = [
+        typed("go", 1),
+        assistant_text("All checks pass.", 2),
+        typed("again", 3),
+        assistant_text("All checks pass.", 4),
+    ];
+    let r = check(
+        &[
+            user("go"),
+            gap_text("All checks pass."),
+            user("again"),
+            gap_text("All checks pass."),
+        ],
+        &lines,
+    );
+    assert_eq!(r.duplicates, 0, "{:?}", r.problems);
+}
+
+#[test]
+fn a_gap_that_is_an_earlier_version_counts_apart_from_an_equal_gap_before_the_same_turn() {
+    // RED on 69d58a83: one earlier version and one equal copy of an answer, drawn before its
+    // turn. The set was told as a whole and the earlier version fell into the duplicates.
+    let lines = [typed("go", 1), assistant_text("All checks pass now.", 2)];
+    let r = check(
+        &[
+            user("go"),
+            gap_text("All checks"),
+            gap_text("All checks pass now."),
+            answer("All checks pass now."),
+        ],
+        &lines,
+    );
+    assert_eq!(
+        (r.earlier_version_gaps, r.duplicates),
+        (1, 1),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[test]
+fn a_preview_marked_by_position_alone_is_no_queued_preview_gap() {
+    // RED (decision 48): the converter took the gap for a queued message by its position only,
+    // the text equal to the later turn is the only other link, so it counts as a duplicate.
+    let lines = [typed("go", 1), typed("do the other thing too", 2)];
+    let r = check(
+        &[
+            user("go"),
+            gap_text("do the other thing too")
+                .queue_preview()
+                .position_only(),
+            user("do the other thing too"),
+        ],
+        &lines,
+    );
+    assert_eq!(r.queued_preview_gaps, 0, "{:?}", r.problems);
+    assert_eq!(r.duplicates, 1, "{:?}", r.problems);
+}
+
+#[test]
+fn two_part_copy_gaps_and_no_turn_count_no_duplicate_and_the_answer_is_missing() {
+    // Pin (R.10.1a): a gap that draws only the start of an answer holds nothing, so two of them
+    // are no duplicate of each other and the answer that no turn draws stays missing.
+    let lines = [
+        typed("go", 1),
+        assistant_text(
+            "first part of the answer and then the last part of the answer",
+            2,
+        ),
+    ];
+    let r = check(
+        &[
+            user("go"),
+            gap_text("first part of the answer"),
+            gap_text("first part of the answer"),
+        ],
+        &lines,
+    );
+    assert_eq!((r.duplicates, r.missing), (0, 1), "{:?}", r.problems);
+}
+
+#[test]
+fn gap_copies_of_an_item_no_turn_takes_are_counted_beyond_the_first() {
+    // RED: `duplicate_gaps_alone_pass` keeps the duplicates at 0, the copies show on their own
+    // counter, so "0 duplicates" never hides them.
+    let lines = [typed("go", 1), assistant_text("All checks pass.", 2)];
+    let r = check(
+        &[
+            user("go"),
+            gap_text("All checks pass."),
+            gap_text("All checks pass."),
+            gap_text("All checks pass."),
+        ],
+        &lines,
+    );
+    assert_eq!(r.duplicates, 0, "{:?}", r.problems);
+    assert_eq!(r.gap_copies_no_turn, 2, "{:?}", r.problems);
+    assert!(r.line().contains("gap-copies-no-turn 2 "), "{}", r.line());
+    let listed = r
+        .listed
+        .iter()
+        .filter(|l| l.starts_with("listed: gap-copies-no-turn:"))
+        .count();
+    assert_eq!(listed, 2, "{:?}", r.listed);
+    // A turn that takes the item leaves no copy without a turn.
+    let with_turn = check(
+        &[
+            user("go"),
+            gap_text("All checks pass."),
+            gap_text("All checks pass."),
+            answer("All checks pass."),
+        ],
+        &lines,
+    );
+    assert_eq!(with_turn.gap_copies_no_turn, 0, "{:?}", with_turn.problems);
+}
+
+#[test]
+fn a_preview_gap_drawn_after_its_turn_was_delivered_is_no_queued_preview_gap() {
+    // RED (the converter's mark plus the gap time before the turn): the gap stands before the turn
+    // in the output but was drawn at 5 s, the turn at 2 s. A queue preview is drawn before the
+    // message is delivered, so this one is a later redraw and counts as a duplicate.
+    let lines = [typed("go", 1), typed("do the other thing too", 2)];
+    let late = Entry::unclassified(1, 5000, "do the other thing too").queue_preview();
+    let turn = Entry::turn(2, 2000, TurnRole::User, "do the other thing too");
+    let r = check(&[user("go"), late, turn], &lines);
+    assert_eq!(r.queued_preview_gaps, 0, "{:?}", r.problems);
+    assert_eq!(r.duplicates, 1, "{:?}", r.problems);
+    // Drawn before the delivery, the same gap is a queued preview.
+    let early = Entry::unclassified(1, 1000, "do the other thing too").queue_preview();
+    let turn = Entry::turn(2, 2000, TurnRole::User, "do the other thing too");
+    let ok = check(&[user("go"), early, turn], &lines);
+    assert_eq!(
+        (ok.queued_preview_gaps, ok.duplicates),
+        (1, 0),
+        "{:?}",
+        ok.problems
+    );
+}
+
+#[test]
+fn a_queued_preview_row_names_its_own_gap_and_its_turn() {
+    // RED: the listing row of a queued preview gap carries the seq and time of the gap itself,
+    // so the gate can see that the gap was drawn at or before its turn, no join by text.
+    let lines = [typed("go", 1), typed("do the other thing too", 2)];
+    let gap = Entry::unclassified(7, 1000, "do the other thing too").queue_preview();
+    let turn = Entry::turn(9, 2000, TurnRole::User, "do the other thing too");
+    let r = check(&[user("go"), gap, turn], &lines);
+    let row = r
+        .listed
+        .iter()
+        .find(|l| l.starts_with("listed: queued-preview-gaps:"))
+        .unwrap_or_else(|| panic!("{:?}", r.listed));
+    assert!(row.contains("gap seq 7 time 1.000"), "{row}");
+    assert!(row.ends_with("[seq 9, time 2.000]"), "{row}");
+}
+
+#[test]
+fn one_gap_that_holds_two_items_of_a_turn_counts_once_at_that_turn() {
+    // RED, the shape of 0toag5m: a running group row draws both calls, the finished row of the
+    // same two calls is the turn. The gap is one drawing and counts as one duplicate, not one
+    // per item it holds.
+    let lines = [
+        typed("go", 1),
+        bash("b1", "make build", 2),
+        bash("b2", "make test", 3),
+        tool_result("b1", 4),
+        tool_result("b2", 4),
+    ];
+    let running = "Running 2 shell commands…\n⎿  $ make build";
+    let r = check(
+        &[user("go"), gap_text(running), tool("Ran 2 shell commands")],
+        &lines,
+    );
+    assert_eq!(r.duplicates, 1, "{:?}", r.problems);
 }

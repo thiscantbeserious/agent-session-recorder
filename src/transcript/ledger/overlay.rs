@@ -195,7 +195,7 @@ impl Ledger {
                 let item = gap_item(&s.block, s.time_ms);
                 match anchor {
                     Some(&j) => gaps.put(Some(places[j]), item),
-                    None => gaps.put_last(item),
+                    None => gaps.put_by_time(&self.items, s.time_ms, item),
                 }
             }
         }
@@ -286,7 +286,7 @@ impl Ledger {
             match (above, below) {
                 (Some(p), _) => gaps.put(Some(known.places[p]), item),
                 (None, Some(p)) => gaps.put(known.places[p].checked_sub(1), item),
-                (None, None) => gaps.put_last(item),
+                (None, None) => gaps.put_by_time(&self.items, strip.time_ms, item),
             }
         }
     }
@@ -383,7 +383,6 @@ struct Known<'a> {
 struct Gaps {
     front: Vec<Item>,
     after: HashMap<usize, Vec<Item>>,
-    last: Vec<Item>,
     count: usize,
 }
 
@@ -397,9 +396,10 @@ impl Gaps {
         }
     }
 
-    fn put_last(&mut self, item: Item) {
-        self.count += 1;
-        self.last.push(item);
+    /// A gap no neighbour places: after the last item that is not later than its page, before
+    /// all items when every item is. The page time is all the evidence there is.
+    fn put_by_time(&mut self, items: &[Item], time_ms: u64, item: Item) {
+        self.put(items.iter().rposition(|i| i.time_ms <= time_ms), item);
     }
 
     fn insert_into(mut self, items: Vec<Item>) -> Vec<Item> {
@@ -409,7 +409,6 @@ impl Gaps {
             out.push(item);
             out.extend(self.after.remove(&at).into_iter().flatten());
         }
-        out.append(&mut self.last);
         out
     }
 }

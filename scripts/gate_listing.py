@@ -41,7 +41,7 @@ RULES = (
 )
 # count-only buckets: the `listed:` name -> the number it must equal on the check line
 BUCKETS = ('unverified', 'earlier-version-gaps', 'queued-preview-gaps', 'queued-preview-found',
-           'pre-start-unproven', 'continued-repeat', 'answers-from-thinking', 'held-before-session',
+           'pre-start-unproven', 'continued-repeat', 'answers-from-thinking', 'held-before-session', 'gap-copies-no-turn',
            'after-recording-unproven', 'stale-running-unproven', 'held-after-file-end', 'end-contradiction')
 EXCLUDED = ('never-drawn', 'group-run', 'after-recording', 'counted-proven-on-screen')
 COLUMNS = ('wrong', 'duplicates', 'stale-running', 'wrong-flags', 'missing-flags', 'missing') + BUCKETS \

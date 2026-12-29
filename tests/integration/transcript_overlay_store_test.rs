@@ -304,3 +304,125 @@ fn a_recording_that_ends_on_a_dialog_gives_its_text_one_gap() {
         .collect();
     assert_eq!(gaps, ["gap:Unclassified:Allow this?"], "{gaps:?}");
 }
+
+/// Three placed pages: `alpha` at 1000, `beta` at 2000, `gamma` at 3000.
+fn three_turns() -> agr::transcript::Ledger {
+    use crate::helpers::ledger_blocks::{answer as ans, user as usr};
+    let mut l = agr::transcript::Ledger::new();
+    l.align(&[usr("alpha")], 1000).unwrap();
+    l.align(&[usr("alpha"), ans("beta")], 2000).unwrap();
+    l.align(&[usr("alpha"), ans("beta"), usr("gamma")], 3000)
+        .unwrap();
+    l
+}
+
+#[test]
+fn a_page_without_a_neighbour_is_a_gap_at_its_time_not_at_the_end() {
+    // RED (O1b): nothing above the block says where it lies, its page time does: after `alpha`
+    // (1000), before `beta` (2000).
+    use crate::helpers::ledger_blocks::{answer as ans, shape as lshape};
+    let mut l = three_turns();
+    l.skipped_page(&[ans("zeta")], 1500);
+    let e = lshape(&l.finish());
+    assert_eq!(
+        e,
+        [
+            "User:alpha",
+            "gap:Unclassified:zeta",
+            "Assistant:beta",
+            "User:gamma"
+        ],
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_page_drawn_before_every_item_is_a_gap_before_them() {
+    // RED (O1b).
+    use crate::helpers::ledger_blocks::{answer as ans, shape as lshape};
+    let mut l = three_turns();
+    l.skipped_page(&[ans("zeta")], 500);
+    let e = lshape(&l.finish());
+    assert_eq!(
+        e,
+        [
+            "gap:Unclassified:zeta",
+            "User:alpha",
+            "Assistant:beta",
+            "User:gamma"
+        ],
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_page_at_the_time_of_an_item_is_a_gap_after_that_item() {
+    // RED (O1b): an item's time is the time of the first page that drew it, so a page at that
+    // same millisecond is not earlier than the item: the gap follows it.
+    use crate::helpers::ledger_blocks::{answer as ans, shape as lshape};
+    let mut l = three_turns();
+    l.skipped_page(&[ans("zeta")], 2000);
+    let e = lshape(&l.finish());
+    assert_eq!(
+        e,
+        [
+            "User:alpha",
+            "Assistant:beta",
+            "gap:Unclassified:zeta",
+            "User:gamma"
+        ],
+        "{e:?}"
+    );
+}
+
+#[test]
+fn two_pages_without_a_neighbour_keep_their_store_order_at_their_place() {
+    // RED (O1b).
+    use crate::helpers::ledger_blocks::{answer as ans, shape as lshape};
+    let mut l = three_turns();
+    l.skipped_page(&[ans("zeta")], 1500);
+    l.skipped_page(&[ans("eta")], 1600);
+    let e = lshape(&l.finish());
+    assert_eq!(
+        e,
+        [
+            "User:alpha",
+            "gap:Unclassified:zeta",
+            "gap:Unclassified:eta",
+            "Assistant:beta",
+            "User:gamma"
+        ],
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_page_with_a_unique_neighbour_above_keeps_its_place_not_its_time() {
+    // Guard (passes on parent): the block above is `alpha`, it stands once in the ledger, the
+    // gap goes after it whatever the page time says.
+    use crate::helpers::ledger_blocks::{answer as ans, shape as lshape, user as usr};
+    let mut l = three_turns();
+    l.skipped_page(&[usr("alpha"), ans("zeta")], 2500);
+    let e = lshape(&l.finish());
+    assert_eq!(e[..2], ["User:alpha", "gap:Unclassified:zeta"], "{e:?}");
+}
+
+#[test]
+fn a_dialog_over_the_conversation_keeps_its_place_under_the_last_window_block() {
+    // Guard (passes on parent): a page of unknown blocks sits under the window's blocks, the
+    // nearest one gives the place, the time is not used.
+    use crate::helpers::ledger_blocks::{shape as lshape, unknown};
+    let mut l = three_turns();
+    l.skipped_page(&[unknown("Pick one")], 1500);
+    let e = lshape(&l.finish());
+    assert_eq!(
+        e,
+        [
+            "User:alpha",
+            "Assistant:beta",
+            "User:gamma",
+            "gap:Unclassified:Pick one"
+        ],
+        "{e:?}"
+    );
+}

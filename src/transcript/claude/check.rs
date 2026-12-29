@@ -148,6 +148,8 @@ struct Matcher<'a> {
     repeats: HashMap<usize, Repeat>,
     /// The collapsed text of every unclassified gap that paired with a transcript item.
     gap_texts: HashMap<usize, Vec<GapText>>,
+    /// Gap entries seen so far, the next number is the id of the next gap.
+    gaps_seen: usize,
     /// Terminal widths of the recording, to find words the terminal broke.
     widths: &'a [usize],
     /// Every distinct row the recording drew.
@@ -810,6 +812,9 @@ impl<'a> Matcher<'a> {
             .flatten()
             .cloned()
             .collect();
+        // A gap that holds several items of the turn is one drawing.
+        let mut seen = HashSet::new();
+        let texts: Vec<GapText> = texts.into_iter().filter(|g| seen.insert(g.id)).collect();
         if texts.is_empty() {
             return;
         }
@@ -817,24 +822,36 @@ impl<'a> Matcher<'a> {
         let earlier = |GapText { text: g, .. }: &GapText| {
             g.len() < turn.len() && turn.starts_with(g.as_str()) && turn[g.len()..].starts_with(' ')
         };
-        match entry.role() {
-            Role::Assistant | Role::Tool if texts.iter().all(earlier) => {
-                self.report.earlier_version_gaps += texts.len() as u64;
-                self.list_each("earlier-version-gaps", entry, &texts);
-            }
-            // The converter marked the gap as a running version of a tool row, the call is the key.
-            Role::Tool if texts.iter().all(|t| earlier(t) || t.running) => {
-                self.report.earlier_version_gaps += texts.len() as u64;
-                self.list_each("earlier-version-gaps", entry, &texts);
-            }
-            // Only a gap the converter marked as a queue preview, with the text of the turn.
-            Role::User if texts.iter().all(|t| t.preview && t.text == turn) => {
-                self.report.queued_preview_gaps += texts.len() as u64;
-                self.list_each("queued-preview-gaps", entry, &texts);
-            }
-            _ => {
-                self.report.duplicates += 1;
-                self.problem("duplicate of a gap", entry);
+        // Each gap is told by itself, so the count never depends on the order the gaps were drawn
+        // in (O1a): an earlier version, a queue preview or a copy.
+        for g in &texts {
+            let one = std::slice::from_ref(g);
+            match entry.role() {
+                Role::Assistant | Role::Tool if earlier(g) => {
+                    self.report.earlier_version_gaps += 1;
+                    self.list_each("earlier-version-gaps", entry, one);
+                }
+                // The converter marked the gap as a running version of a tool row, the call is the key.
+                Role::Tool if g.running => {
+                    self.report.earlier_version_gaps += 1;
+                    self.list_each("earlier-version-gaps", entry, one);
+                }
+                // Only a gap the converter marked as a queue preview, with the text of the turn.
+                Role::User
+                    if g.preview
+                        && !g.position_only
+                        && g.text == turn
+                        && g.time_ms <= entry.time_ms() =>
+                {
+                    self.report.queued_preview_gaps += 1;
+                    // The row names the gap itself, the proof that it came before its turn.
+                    let head = format!("gap seq {} {}: {}", g.seq, secs(g.time_ms as i64), g.text);
+                    self.list("queued-preview-gaps", "User", &head, at_entry(entry));
+                }
+                _ => {
+                    self.report.duplicates += 1;
+                    self.problem("duplicate of a gap", entry);
+                }
             }
         }
     }
@@ -853,6 +870,29 @@ impl<'a> Matcher<'a> {
             .filter(|&i| matches!(&self.items[i], Item::Typed { text: t, .. } if t.replace('`', "").starts_with(start)))
             .map(|at| Cand { at, used: vec![at] })
             .collect()
+    }
+
+    /// The gap copies of an item no turn took, beyond the first: no duplicate (gaps alone are one
+    /// drawing repeated) but never silent.
+    fn gap_copies_no_turn(&mut self) {
+        let mut open: Vec<usize> = self
+            .gap_texts
+            .iter()
+            .filter(|(item, gaps)| gaps.len() > 1 && !self.turn_paired.contains(item))
+            .map(|(item, _)| *item)
+            .collect();
+        open.sort_unstable();
+        for item in open {
+            let pos = self.after(item);
+            let copies: Vec<String> = self.gap_texts[&item][1..]
+                .iter()
+                .map(|g| g.text.clone())
+                .collect();
+            for text in copies {
+                self.report.gap_copies_no_turn += 1;
+                self.list("gap-copies-no-turn", "Gap", &text, pos.clone());
+            }
+        }
     }
 
     /// Queue preview gaps whose transcript message no turn took: found.
@@ -906,6 +946,7 @@ impl<'a> Matcher<'a> {
 
     /// An unclassified gap only takes part in the duplicate check, never in the order.
     fn gap(&mut self, entry: &Entry) {
+        self.gaps_seen += 1;
         let mut cands = self.cands(entry);
         if entry.is_queue_preview() {
             let previews = self.preview_cands(entry.text().unwrap_or_default());
@@ -950,6 +991,10 @@ impl<'a> Matcher<'a> {
                 self.gap_texts.entry(*u).or_default().push(GapText {
                     text: collapse(entry.text().unwrap_or_default()),
                     preview: entry.is_queue_preview(),
+                    position_only: entry.is_position_only(),
+                    id: self.gaps_seen,
+                    time_ms: entry.time_ms(),
+                    seq: entry.seq(),
                     running: entry.is_running_version(),
                 });
             }
@@ -1145,6 +1190,13 @@ impl<'a> Matcher<'a> {
 struct GapText {
     text: String,
     preview: bool,
+    /// The converter took the gap for a queued message by its position alone (decision 48).
+    position_only: bool,
+    /// The gap entry, one number for every item it holds.
+    id: usize,
+    /// When the gap was drawn, a queue preview is drawn before its message is delivered.
+    time_ms: u64,
+    seq: u64,
     running: bool,
 }
 
@@ -1226,6 +1278,7 @@ pub fn check_against_clock(
         resume_at: String::new(),
         label_claimed: HashSet::new(),
         gap_texts: HashMap::new(),
+        gaps_seen: 0,
         repeats: repeats(&items),
         widths,
         screen: Screen::new(screen, entries.iter().filter_map(Entry::text)),
@@ -1291,6 +1344,7 @@ pub fn check_against_clock(
     }
     m.uncovered_runs();
     m.previews_found();
+    m.gap_copies_no_turn();
     m.judge_age_doubts();
     m.judge_late_running();
     m.end_note();
