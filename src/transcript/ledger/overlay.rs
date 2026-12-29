@@ -430,5 +430,6 @@ fn gap_item(block: &Block, time_ms: u64) -> Item {
         frames: u32::MAX,
         versions: 1,
         id: None,
+        origin: None,
     }
 }

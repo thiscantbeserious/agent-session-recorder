@@ -40,6 +40,7 @@ impl Ledger {
                 frames: u32::MAX,
                 versions: 1,
                 id: None,
+                origin: None,
             };
             // At its place: after the item it faces, before all items when it lies beyond them.
             gaps.push((facing.map_or(0, |at| at + 1), item));

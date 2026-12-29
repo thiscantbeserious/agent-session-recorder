@@ -320,6 +320,7 @@ impl Ledger {
             frames: live.frames,
             versions: live.versions,
             id: Some(live.id),
+            origin: None,
         });
         // The call is certain, but its end was never seen: a cut gap follows the turn (decision
         // 43). A tool still running on the last screen has nothing cut, the recording ended.
@@ -344,6 +345,7 @@ impl Ledger {
             frames: u32::MAX,
             versions: 1,
             id: None,
+            origin: None,
         });
     }
 

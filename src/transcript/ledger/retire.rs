@@ -413,6 +413,9 @@ impl Ledger {
         for text in settle_views(live) {
             self.counts.gaps_added += 1;
             self.push_gap(Gap::Unclassified(text), live.time_ms);
+            if let Some(item) = self.items.last_mut() {
+                item.origin = Some(live.id);
+            }
         }
     }
 
@@ -440,6 +443,7 @@ impl Ledger {
             frames: before.frames,
             versions: before.versions,
             id: Some(before.id),
+            origin: None,
         });
         // Its end was never seen (decision 43).
         if running {
@@ -458,7 +462,17 @@ impl Ledger {
         }
         // Equal texts of two window blocks are two calls, each keeps its note.
         if let Some(note) = self.dropped_seen.get(&(owner, text.clone())) {
-            return Some(*note);
+            let note = *note;
+            // Another block hit a note with no owner: the note stands for more than one block, so
+            // its entry names none. A wrong block is worse than none.
+            if owner.is_none() {
+                if let Some(l) = self.dropped_list.iter_mut().find(|l| l.note == note) {
+                    if l.block.is_some_and(|b| b != live.id) {
+                        l.block = None;
+                    }
+                }
+            }
+            return Some(note);
         }
         self.next_note += 1;
         let note = self.next_note;
@@ -470,6 +484,9 @@ impl Ledger {
             owner,
             drawings: 1,
             note,
+            // Only a running tool: it can become a turn of the same block, a spinner never does.
+            block: (owner.is_none() && live.block.kind == BlockKind::Tool(ToolState::Running))
+                .then_some(live.id),
         });
         Some(note)
     }

@@ -50,6 +50,10 @@ struct Item {
     /// The window block it was (`Live.id`), also for the gap a retired settled block became,
     /// `None` for any other gap.
     id: Option<u64>,
+    /// The window block that made a gap that is no turn of it (the extra views of a prompt). Read
+    /// only where the entries get their block, never by `holder_of`: the turn of the same
+    /// `Live.id` stays the holder by identity, not by push order.
+    origin: Option<u64>,
 }
 
 /// A replaced block whose fate is settled at the end.
@@ -66,6 +70,11 @@ struct Listed {
     drawings: u32,
     /// Which note it is, the drops of these rows name it (`DropEvent::note`).
     note: u64,
+    /// The window block of a running tool that was replaced with no owner named, only the id of
+    /// the entry the note settles as. `owner` (placement, note key) is not changed by it. A note
+    /// that more than one block hit (equal text, no owner) names no block: a wrong block is worse
+    /// than none.
+    block: Option<u64>,
 }
 
 /// A settled turn that a page did not show and that went into the history as a gap. It is the
@@ -679,6 +688,7 @@ impl Ledger {
                         frames: u32::MAX,
                         versions: 1,
                         id: None,
+                        origin: None,
                     },
                 ));
             }
@@ -746,6 +756,7 @@ impl Ledger {
             frames: u32::MAX,
             versions: 1,
             id: None,
+            origin: None,
         });
         self.fresh.push((cand.block.clone(), time_ms));
         self.counts.new += 1;
@@ -889,6 +900,7 @@ impl Ledger {
                     running,
                     owner: owner_id,
                     note,
+                    block,
                     ..
                 },
                 _,
@@ -913,7 +925,7 @@ impl Ledger {
                 if fate == "uncategorised" {
                     let seq = out.len() as u64;
                     let mut gap = Entry::unclassified(seq, time, &text);
-                    gap.set_block(owner_id);
+                    gap.set_block(owner_id.or(block));
                     note_gap.insert(note, seq);
                     out.push(if running { gap.running_version() } else { gap });
                 }
@@ -974,7 +986,7 @@ impl Ledger {
             let end = bounds.get(index + 1).map_or(items_end, |b| b.0);
             out[bounds[index].1..end]
                 .iter_mut()
-                .for_each(|e| e.set_block(item.id));
+                .for_each(|e| e.set_block(item.id.or(item.origin)));
         }
         settle(&mut out, None);
         // `kept` runs over the block items that are not cut, in item order.
@@ -1204,6 +1216,7 @@ impl Ledger {
                     frames: u32::MAX,
                     versions: 1,
                     id: None,
+                    origin: None,
                 },
             );
         }
@@ -1276,6 +1289,7 @@ impl Ledger {
                     frames: u32::MAX,
                     versions: 1,
                     id: None,
+                    origin: None,
                 });
             }
         }
