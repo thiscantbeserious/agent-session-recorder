@@ -138,3 +138,32 @@ fn the_coverage_line_of_a_paired_item_names_the_block_of_its_entry() {
     let v: serde_json::Value = serde_json::from_str(l).unwrap();
     assert_eq!(v["block"], 7, "{l}");
 }
+
+#[test]
+fn a_coverage_row_never_names_the_block_of_an_earlier_holder_when_its_entry_has_none() {
+    use crate::helpers::transcript_lines::*;
+    use agr::transcript::claude::check_against_full;
+    use agr::transcript::Entry;
+    // Two gaps hold the same typed prompt, the later one has no window block.
+    let mut first = Entry::unclassified(0, 0, "go ahead with the plan");
+    first.set_block(Some(5));
+    let second = Entry::unclassified(1, 0, "go ahead with the plan");
+    let lines = [typed("go ahead with the plan", 1)];
+    let r = check_against_full(
+        &[first, second],
+        &lines.concat(),
+        START_MS,
+        START_MS + 600_000,
+        &[],
+        "",
+    )
+    .unwrap();
+    let row: serde_json::Value = r
+        .coverage
+        .iter()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["text"].as_str().is_some_and(|t| t.contains("go ahead")))
+        .expect("a coverage row");
+    assert_eq!(row["seq"], 1, "{row}");
+    assert!(row["block"].is_null(), "{row}");
+}

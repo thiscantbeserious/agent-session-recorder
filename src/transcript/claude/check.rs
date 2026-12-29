@@ -452,9 +452,11 @@ impl<'a> Matcher<'a> {
     fn place(&mut self, used: &[usize], entry: &Entry) {
         for u in used {
             self.placed.insert(*u, (entry.seq(), entry.time_ms()));
-            if let Some(b) = entry.block() {
-                self.placed_block.insert(*u, b);
-            }
+            // The block follows the entry that holds the item now, none when that entry has none.
+            match entry.block() {
+                Some(b) => self.placed_block.insert(*u, b),
+                None => self.placed_block.remove(u),
+            };
         }
     }
 
