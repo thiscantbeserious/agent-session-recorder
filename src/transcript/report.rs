@@ -1,6 +1,6 @@
 //! The totals of one conversion, per step and per rule (ADR 7.3). Every count must close.
 
-use super::{Counts, DropLog, RowAccount, Unshown};
+use super::{Counts, DropLog, RowAccount, ScrollbackDrop, Unshown};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default)]
@@ -46,6 +46,8 @@ pub struct Report {
     /// Per `fated` row the seq of the first entry of the kept item that holds it (superseded and
     /// collapsed-detail rows), `None` otherwise (report only).
     pub fate_holders: Vec<Option<u64>>,
+    /// Every block copy that left the output as a scroll-back redraw (decision 63).
+    pub scrollback_redraw: Vec<ScrollbackDrop>,
     /// Rows erased in place less than 500 ms after they were set, so not kept (ADR 6.6.1).
     pub erased_unsettled: u64,
     /// Settled conversation rows overwritten with other text that shows nowhere else, not kept.

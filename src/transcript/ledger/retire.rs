@@ -22,6 +22,11 @@ impl Ledger {
                 && same_rows(&was, &now)
                 && head_of(&old.block.text) != head_of(&new.text)
             {
+                // A block with no rows under its label yet: its label is noted as a label (decision 61).
+                // A label that only grows is no other label here: the flip below notes it whole.
+                if was.is_empty() && self.note_label(old, new) {
+                    return;
+                }
                 // A head the block flips back to is the version already noted for it: one per head.
                 // Exact rows: a grown flip-back under the same head is another drawing of
                 // that head, the earlier note cannot hold it (decision 48).
@@ -39,15 +44,24 @@ impl Ledger {
             }
             // Rows that vanish may never come back, so the last drawn ones are noted too. When they
             // come back, the kept block holds them and the fate at the end is superseded.
+            let rows_kept = !was.is_empty() && !now.is_empty() && same_rows(&was, &now);
+            // A block with no rows under its label yet keeps an earlier label too (decision 61).
+            if rows_kept || was.is_empty() {
+                self.note_label(old, new);
+            }
             if !was.is_empty() && (now.is_empty() || !same_rows(&was, &now)) {
                 // The same rows noted before for this block (they vanished and came back, grown) are
                 // one version: the note takes the later drawing. A cut of the noted rows keeps the
                 // note's text, the note already holds every character the cut shows.
                 let same = self.dropped_list.iter_mut().find(|l| {
-                    l.owner == Some(old.id) && head_of(&l.text) == head_of(&old.block.text) && {
-                        let noted = rows_under(&l.text);
-                        same_rows(&noted, &was) || cut_with_ellipsis(&was, &noted)
-                    }
+                    // A label note (one row) is no drawing of the rows.
+                    l.owner == Some(old.id)
+                        && l.text.contains('\n')
+                        && head_of(&l.text) == head_of(&old.block.text)
+                        && {
+                            let noted = rows_under(&l.text);
+                            same_rows(&noted, &was) || cut_with_ellipsis(&was, &noted)
+                        }
                 });
                 let note = match same {
                     Some(listed) if same_rows(&rows_under(&listed.text), &was) => {
@@ -109,7 +123,7 @@ fn same_rows(old: &str, new: &str) -> bool {
 /// The text without a trailing bracket of running counters, `(3s)` or `(1m 5s · 4 lines)`: only
 /// a bracket after a space whose every part is timer-shaped (a counter, `N lines`, `N tokens`,
 /// `↓ N tokens`). A bracket of real arguments, `Fetch(10.0.0.1)` or `ping (10.0.0.1)`, stays.
-fn without_timer(rows: &str) -> String {
+pub(super) fn without_timer(rows: &str) -> String {
     // `12`, `1.2k`
     let number = |n: &str| {
         let n = n.strip_suffix('k').unwrap_or(n);
@@ -315,7 +329,7 @@ impl Ledger {
     /// block were animation and are replaced. A settled turn must not vanish: what stands
     /// before it is committed to keep the order, then it becomes an unclassified gap.
     pub(super) fn retire(&mut self, window: &mut [Live], live: Live, bottom: bool) {
-        self.exited.insert(live.id);
+        self.left(live.id);
         if live.committed {
             return;
         }
@@ -395,6 +409,7 @@ impl Ledger {
         for (g, i) in ghosts.into_iter().zip(turns) {
             // It is in the window again: leaving it again must be through a named path too.
             self.exited.remove(&g.live.id);
+            self.left_ms.remove(&g.live.id);
             fresh[i] = Slot::Old(g.live);
         }
         fresh
@@ -426,6 +441,7 @@ impl Ledger {
         }
         before.committed = true;
         self.counts.committed += 1;
+        // Committed early, it still stands in the window: no `left_ms` yet.
         self.exited.insert(before.id);
         self.settle_prompt(before);
         let body = Body::Block {
@@ -443,6 +459,7 @@ impl Ledger {
             frames: before.frames,
             versions: before.versions,
             id: Some(before.id),
+            redraws: Vec::new(),
             origin: None,
         });
         // Its end was never seen (decision 43).
@@ -455,6 +472,65 @@ impl Ledger {
     /// The first time a replaced block has this text it is listed, its fate is settled at the end
     /// and it goes in the output where its time puts it, or right before the item of `owner`, the
     /// window block it is an earlier version of.
+    /// A running call that keeps its rows and changes the label over them: the earlier label is
+    /// noted as its own row, its fate is settled at the end (a description stays an
+    /// earlier-version gap, stage 8.14). A label that only ticks or grows is the same label.
+    fn note_label(&mut self, old: &Live, new: &Block) -> bool {
+        let head = |t: &str| {
+            // The timer bracket, `(4s)`, is no part of the label (head-flip rule 9dd5bd43).
+            let first = without_timer(&super::collapse(t.lines().next().unwrap_or("")));
+            let label = super::matching::without_counter(first.trim_end_matches('…').trim_end());
+            label.trim_end_matches('…').trim_end().to_string()
+        };
+        let (was, now) = (head(&old.block.text), head(&new.text));
+        // Only the same label after the timer and counter is the same label: a label that is
+        // contained in or starts the next one is another text (decision 48).
+        if was.is_empty() || now == was {
+            return false;
+        }
+        let label = Block {
+            text: old.block.text.lines().next().unwrap_or("").to_string(),
+            ..old.block.clone()
+        };
+        let live = Live {
+            block: label.clone(),
+            ..old.clone()
+        };
+        let note = self.note_dropped(&live, Some(old.id));
+        self.drop_rows("replaced-animation", &label, Some(old.id), note);
+        // The note of this block and this text, new or found: the last note of the list can be
+        // another block's.
+        if let Some(noted) = self
+            .dropped_list
+            .iter_mut()
+            .find(|l| note.is_some_and(|n| l.note == n))
+        {
+            noted.label = !noted.text.contains('\n');
+        }
+        // A label noted again is a later note: a version noted between the two is before it.
+        let next = self.next_order();
+        if let Some(l) = self
+            .dropped_list
+            .iter_mut()
+            .find(|l| l.label && note.is_some_and(|n| l.note == n))
+        {
+            l.order = next;
+        }
+        // The screen with the old label is a complete block of its page: it is noted whole after
+        // the label, so it ends as a gap with its text and holds the label as its head row.
+        self.note_dropped(old, Some(old.id));
+        true
+    }
+
+    /// An order after every note made so far, a label noted again takes a new one.
+    fn next_order(&self) -> usize {
+        self.dropped_list
+            .iter()
+            .map(|l| l.order + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
     fn note_dropped(&mut self, live: &Live, owner: Option<u64>) -> Option<u64> {
         let text = super::collapse(&live.block.text);
         if text.is_empty() {
@@ -474,6 +550,7 @@ impl Ledger {
             }
             return Some(note);
         }
+        let order = self.next_order();
         self.next_note += 1;
         let note = self.next_note;
         self.dropped_seen.insert((owner, text), note);
@@ -483,10 +560,12 @@ impl Ledger {
             running: live.block.kind == BlockKind::Tool(ToolState::Running),
             owner,
             drawings: 1,
+            label: false,
             note,
-            // Only a running tool: it can become a turn of the same block, a spinner never does.
-            block: (owner.is_none() && live.block.kind == BlockKind::Tool(ToolState::Running))
-                .then_some(live.id),
+            order,
+            // The window block the note was drawn as. Not a spinner (Unknown): it never becomes a
+            // turn of the same block, so its id would name a block no turn holds.
+            block: (owner.is_none() && live.block.kind != BlockKind::Unknown).then_some(live.id),
         });
         Some(note)
     }

@@ -40,7 +40,7 @@ RULES = (
     ('missing:', 'missing'),
 )
 # count-only buckets: the `listed:` name -> the number it must equal on the check line
-BUCKETS = ('unverified', 'earlier-version-gaps', 'queued-preview-gaps', 'queued-preview-found',
+BUCKETS = ('unverified', 'earlier-version-gaps', 'scrollback-redraw', 'queued-preview-gaps', 'queued-preview-found',
            'pre-start-unproven', 'continued-repeat', 'answers-from-thinking', 'held-before-session', 'gap-copies-no-turn',
            'after-recording-unproven', 'stale-running-unproven', 'held-after-file-end', 'end-contradiction')
 EXCLUDED = ('never-drawn', 'group-run', 'after-recording', 'counted-proven-on-screen')
@@ -55,6 +55,13 @@ def is_listing_line(line):
 def digest(text):
     return hashlib.sha1(' '.join(text.split()).encode()).hexdigest()[:16]
 
+
+FIELDS = re.compile(r' fields (\S+) to (\S+)$')
+
+def split_fields(line):
+    """(line without its closing `fields <from> to <to>` part, (from, to) or None) (PLAN P1d after-end half)."""
+    m = FIELDS.search(line)
+    return (line[:m.start()], (m[1], m[2])) if m else (line, None)
 
 def position(line):
     """(text without the position, after-flag, seq, time) of a line, None when it has none."""
@@ -241,9 +248,12 @@ def apply_cut(results):
             raise CutError(f'{r["name"]}: a cut recording without its derived cut')
         p = r['cut_proof']
         lo, hi = sorted((p['time'] - p['span'], p['header']))
-        # a problem row between the two places of the earliest stamp: whether its session's transcript holds it is not known
-        between = [x for x in r.get('listing') or [] if x['source'] == 'check' and not x.get('after') and x.get('seq') is not None
-                   and x['seq'] < r['cut_seq'] and x.get('time') is not None and lo <= x['time'] < hi]
+        # a problem row between the two places of the earliest stamp: whether its session's transcript holds it is not known.
+        # A scroll-back redraw row asks nothing of the transcript (its holder is in the output): left out, counted.
+        window = [x for x in r.get('listing') or [] if x['source'] == 'check' and not x.get('after') and x.get('seq') is not None
+                  and x['seq'] < r['cut_seq'] and x.get('time') is not None and lo <= x['time'] < hi]
+        between = [x for x in window if x['column'] != 'scrollback-redraw']
+        r['window_redraw'] = len(window) - len(between)
         if between:
             raise CutError(f'{r["name"]}: {len(between)} check rows lie between the two places of the earliest stamp '
                            f'({lo:.3f} to {hi:.3f}), first seq {between[0]["seq"]} time {between[0]["time"]}')
@@ -296,12 +306,33 @@ def counts():
     return sorted({n for n in KIND_COUNT.values() if n})
 
 
+# the parts of the refused line, each with its own `listed: refused-<part>:` rows (PLAN P1d part 2 and its after-end half)
+REFUSED_PARTS = ('before-session', 'after-recording')
+
+class UnknownPart(CutError):
+    """A part of the refused line the gate cannot read: its rows cannot be checked."""
+
 def parse_refused(lines):
-    """The counts by cause of the one `refused` line of a check run (PLAN P1d part 2), None when there is not exactly one."""
+    """The counts by part of the one `refused` line of a check run, None when there is not exactly one."""
     got = [l for l in lines if l.startswith('refused ')]
     if len(got) != 1:
         return None
-    return {k: int(n) for k, n in re.findall(r'([a-z-]+) (\d+)', got[0][len('refused '):])}
+    words = got[0][len('refused '):].split()
+    pairs = list(zip(words[::2], words[1::2]))
+    if len(words) % 2 or any(k not in REFUSED_PARTS or not n.isdigit() for k, n in pairs):
+        raise UnknownPart(f'refused line with an unknown or unread part: {got[0]}')
+    return {k: int(n) for k, n in pairs}
+
+def parse_moved(lines):
+    """The counts of the one `moved pairings K changed fates F changed items I passes P` line of a check run (PLAN P1d after-end
+    half), None when there is not exactly one."""
+    got = [l for l in lines if l.startswith('moved pairings ')]
+    if len(got) != 1:
+        return None
+    m = re.fullmatch(r'moved pairings (\d+) changed fates (\d+) changed items (\d+) passes (\d+)', got[0])
+    if not m:
+        raise UnknownPart(f'moved pairings line with an unknown or unread part: {got[0]}')
+    return dict(pairings=int(m[1]), fates=int(m[2]), items=int(m[3]), passes=int(m[4]))
 
 def _matched(line, name):
     m = re.search(r'(?<![\w-])' + name + r' (\d+)/(\d+)', line)
@@ -368,12 +399,18 @@ class GaugeStop(RuntimeError):
     """A drop line without `held` (PLAN 0b-1 3.3): the gauge stops, recount.py does not catch it."""
 
 
+# the kinds of an AGR_UNSHOWN_DROPS line, each with its branch in ledger_rows
+DROP_KINDS = ('drop', 'fate', 'scrollback-redraw')
+
+
 def drop_lines(path):
     """The drop lines of an AGR_UNSHOWN_DROPS file, each with its `held` list."""
     with open(path, errors='replace') as fh:
         for line in fh:
             if line.strip():
                 d = json.loads(line)
+                if d.get('kind') not in DROP_KINDS:
+                    raise GaugeStop('%s: a drops line of kind %r, the gate has no rule for it' % (path, d.get('kind')))
                 if d['kind'] == 'drop' and 'held' not in d:
                     raise GaugeStop('%s: a drop line without held, the binary is older than PLAN 0b-1' % path)
                 yield d
@@ -393,7 +430,8 @@ def read_drops(path):
 def ledger_rows(rec, drops_path, entries):
     """Rows of the ledger buckets from the AGR_UNSHOWN_DROPS file: `rows-not-kept/<rule>` one row per
     drop (weight `rows`), `shown-nowhere/<rule>` the same for a text no block holds, counted on its
-    first drop only (the check counts distinct texts), `replaced-fate/<fate>` one row per replaced block."""
+    first drop only (the check counts distinct texts), `replaced-fate/<fate>` one row per replaced block,
+    `scrollback-redraw` one row per dropped copy with its holder."""
     rows = []
     def base(rule, text, ms, **more):
         seqs = place(entries, ms)
@@ -406,14 +444,25 @@ def ledger_rows(rec, drops_path, entries):
                 if d['held'][i] != 'whole':   # held by the entry of its own block only (0b-1): one counted row per run
                     rows.append(dict(base(d['rule'], d['text'], ms, rows=d['rows'], counted=d['first'][i], holder=d['owner_seq'][i], held=d['held'][i]),
                                      column='shown-nowhere/' + d['rule']))
-        else:
+        elif d['kind'] == 'fate':
             rows.append(dict(base(d['fate'], d['text'], d['time'], rows=1, counted=True), column='replaced-fate/' + d['fate']))
+        elif d['kind'] == 'scrollback-redraw':   # one row per copy, tied to the check line's scrollback-redraw column
+            rows.append(dict(base('scrollback-redraw', d['text'], d['time'], rows=1, counted=True, holder=d['holder_seq'],
+                                  record_seq=d['seq']), column='scrollback-redraw'))
     return [dict(r, rec=rec) for r in rows]
 
 
-def lossy_expected(lossy):
-    """Rows per column the ledger lines of the check output call for."""
+def redraw_key(x):
+    """(seq, holder seq) of a `listed: scrollback-redraw:` row."""
+    return (x['seq'], x.get('holder'))
+
+
+def lossy_expected(lossy, line=''):
+    """Rows per column the ledger lines of the check output call for, and the scroll-back redraws the check line
+    counts."""
     want = {}
+    if m := re.search(r'(?<![\w-])scrollback-redraw (\d+)', line):
+        want['scrollback-redraw'] = int(m[1])
     for l in lossy:
         if l.startswith('rows not kept:'):
             for m in re.finditer(r'([a-z-]+) (\d+) \(shown nowhere (\d+)\)', l):
@@ -431,8 +480,14 @@ def check_rows(rec, lines):
     for line in lines:
         if is_listing_line(line):
             bucket, _, rest = line[len('listed: '):].partition(': ')
+            rest, fields = split_fields(rest)
             body, after, seq, time = position(rest)
             rows.append(row(rec, 'check', bucket, bucket, body, after, seq, time))
+            if bucket == 'scrollback-redraw':   # its holder, read before the head is cut to 60 characters
+                m = re.search(r' holder seq (\d+)$', body.rstrip())
+                rows[-1]['holder'] = int(m[1]) if m else None
+            if fields:
+                rows[-1]['fields'] = fields
             continue
         rule, column = rule_of(line)
         if column:
@@ -501,14 +556,24 @@ def verify(results):
             continue
         have = collections.Counter(x['column'] for x in r.get('listing') or [] if x['source'] == 'check')
         cut = have.pop('no-transcript', 0)
-        refused = have.pop('refused-before-session', 0)
-        if 'refused' in r:   # P1d part 2: a run that went through recount carries its refused line, one listed row per item
+        refused = {c[len('refused-'):]: have.pop(c) for c in list(have) if c.startswith('refused-')}
+        if 'refused' in r:   # P1d part 2: a run that went through recount carries its refused line, one listed row per item and part
             if r['refused'] is None:
                 bad.append(f'{r["name"]}: no single refused line after the check line')
-            elif refused != r['refused'].get('before-session'):
-                bad.append(f'{r["name"]}: refused-before-session listed {refused}, refused line {r["refused"].get("before-session")}')
+            else:
+                for part in sorted(set(refused) | set(r['refused'])):
+                    if refused.get(part, 0) != r['refused'].get(part, 0):
+                        bad.append(f'{r["name"]}: refused-{part} listed {refused.get(part, 0)}, refused line {r["refused"].get(part, 0)}')
         elif refused:
-            bad.append(f'{r["name"]}: {refused} refused-before-session rows without a refused line')
+            bad.append(f'{r["name"]}: {sum(refused.values())} refused rows without a refused line')
+        moved = {k: have.pop(c, 0) for k, c in (('pairings', 'moved-pairing'), ('fates', 'changed-fate'), ('items', 'changed-item'))}
+        if r.get('moved') is None:
+            if any(moved.values()):
+                bad.append(f'{r["name"]}: {sum(moved.values())} moved-pairing, changed-fate or changed-item rows without a moved pairings line')
+        else:
+            for k, n in moved.items():
+                if n != r['moved'][k]:
+                    bad.append(f'{r["name"]}: {k} listed {n}, moved pairings line {r["moved"][k]}')
         bad += cut_proof_problems(r)
         if 'matched_before_cut' in r:   # P1c: the matched counts fell by the turn-held items moved to missing, per kind
             took = collections.Counter(count_of(x['kind']) for x in r.get('listing') or [] if x.get('rule') == 'held before its session' and x.get('how') == 'turn')
@@ -526,7 +591,18 @@ def verify(results):
             for x in r.get('listing') or []:
                 if x['source'] == 'ledger' and x['counted']:
                     weight[x['column']] += x['rows']
-            want = lossy_expected(r['lossy'])
+            # a scroll-back redraw is listed twice, by the drops record and by the check's listed line: the two tie
+            # by (seq, holder seq) or the gate stops, so none of them is seen on one side only. A drops record is never
+            # cut, so its line is found by the rule, also when the cut moved it to no-transcript.
+            recs = collections.Counter((x['record_seq'], x['holder']) for x in r.get('listing') or []
+                                       if x['source'] == 'ledger' and x['column'] == 'scrollback-redraw')
+            said_rows = [x for x in r.get('listing') or [] if x['source'] == 'check' and x.get('rule') == 'scrollback-redraw']
+            said = collections.Counter(map(redraw_key, said_rows))
+            if recs != said:
+                bad.append(f'{r["name"]}: scrollback-redraw drops records (seq, holder) {sorted(recs.elements())} and listed lines {sorted(said.elements())} differ')
+            want = lossy_expected(r['lossy'], r['line'])
+            if moved := sum(x['column'] == 'no-transcript' for x in said_rows):
+                want['scrollback-redraw'] = want.get('scrollback-redraw', 0) + moved
             for column in sorted(set(weight) | set(want)):
                 if weight[column] != want.get(column, 0):
                     bad.append(f'{r["name"]}: ledger {column} listed {weight[column]}, check output {want.get(column, 0)}')
@@ -608,13 +684,15 @@ def self_test():
         'end of run, /resume was not followed by a turn: [seq 5, time 2.000]',
         'listed: unverified: Tool Bash(x) [seq 3, time 1.000]',
         'listed: missing-left-out/after-recording: prompt later [after seq 2, time 700.000]',
+        'listed: scrollback-redraw: Bash(x) ⎿ ok holder seq 1 [seq 4, time 2.500]',
     ]
     rows = check_rows('rec', lines)
     assert [r['column'] for r in rows] == ['wrong', 'duplicates', 'missing', 'missing', 'missing-flags', 'wrong',
-                                           'unverified', 'missing-left-out/after-recording'], rows
+                                           'unverified', 'missing-left-out/after-recording', 'scrollback-redraw'], rows
+    assert (rows[-1]['seq'], rows[-1]['time']) == (4, 2.5), rows[-1]
     assert rows[2]['seq'] is None and rows[2]['after'] and rows[2]['time'] == -3.5
     assert rows[0]['seq'] == 7 and not rows[0]['after']
-    line = 'check: prompts 1/1 wrong 2 duplicates 1 stale-running 0 wrong-flags 0 missing-flags 1 missing 2 unverified 1 earlier-version-gaps 0'
+    line = 'check: prompts 1/1 wrong 2 duplicates 1 stale-running 0 wrong-flags 0 missing-flags 1 missing 2 unverified 1 earlier-version-gaps 0 scrollback-redraw 1'
     res = [dict(name='rec', line=line, lossy=['missing left out: after-recording 1'], listing=rows)]
     assert verify(res) == [], verify(res)
     res[0]['listing'] = rows[1:]
@@ -637,16 +715,35 @@ def self_test():
                  held=['whole'], first=[False], owner_seq=[0], raw=['held']),
             dict(kind='drop', rule='replaced-animation', text='own', rows=1, drops_at=[1500, 4000, 4000], unshown=True,
                  held=['whole', 'none', 'none'], first=[False, True, False], owner_seq=[1, None, None], raw=['own', 'own', ' own']),
-            dict(kind='fate', fate='superseded', text='x', time=1000)]))
+            dict(kind='fate', fate='superseded', text='x', time=1000),
+            dict(kind='scrollback-redraw', text='y z', time=2500, seq=2, holder_seq=0)]))
         lr = ledger_rows('rec', f, tl)
-        res = [dict(name='rec', line='check: wrong 0', lossy=['rows not kept: strip-held 5 (shown nowhere 2), replaced-animation 3 (shown nowhere 1)', 'replaced rows by fate: superseded 1'], silent={}, listing=lr)]
+        # a scroll-back redraw is a ledger row of its own bucket, tied to the check line's column, and the check
+        # lists it once more by its listed line
+        sb = check_rows('rec', ['listed: scrollback-redraw: y z holder seq 0 [seq 2, time 2.500]'])
+        long = check_rows('rec', ['listed: scrollback-redraw: ' + 'w ' * 40 + 'holder seq 12 [seq 2, time 2.500]'])
+        assert redraw_key(long[0]) == (2, 12), long   # the holder survives the 60-character head
+        res = [dict(name='rec', line='check: wrong 0 scrollback-redraw 1', lossy=['rows not kept: strip-held 5 (shown nowhere 2), replaced-animation 3 (shown nowhere 1)', 'replaced rows by fate: superseded 1'], silent={}, listing=lr + sb)]
         assert verify(res) == [], verify(res)
-        res[0]['listing'] = [x for x in lr if not (x['column'].startswith('shown-nowhere') and not x['counted'])] + [x for x in lr if x['column'].startswith('shown-nowhere') and not x['counted']]
+        res[0]['listing'] = [x for x in lr if x['column'] != 'scrollback-redraw'] + sb
+        assert 'rec: ledger scrollback-redraw listed 0, check output 1' in verify(res), verify(res)
+        # each drops record ties to one listed line by its seq and holder seq
+        off = check_rows('rec', ['listed: scrollback-redraw: y z holder seq 1 [seq 2, time 2.500]'])
+        res[0]['listing'] = lr + off
+        assert verify(res) == ['rec: scrollback-redraw drops records (seq, holder) [(2, 0)] and listed lines [(2, 1)] differ'], verify(res)
+        res[0]['listing'] = [x for x in lr if not (x['column'].startswith('shown-nowhere') and not x['counted'])] + [x for x in lr if x['column'].startswith('shown-nowhere') and not x['counted']] + sb
         assert verify(res) == []
         res[0]['listing'] = lr[1:]
         assert verify(res), 'a missing ledger row must fail'
         # the whole drops the gauge tests against their holder entry (PLAN 0b-1 3.4)
         assert read_whole(f) == [('strip-held', 'held', 0, 1500, 'held'), ('replaced-animation', 'own', 1, 1500, 'own')], read_whole(f)
+        # a drops line of a kind the gate has no rule for stops it
+        open(f, 'w').write(json.dumps(dict(kind='other', text='a', time=1500)))
+        try:
+            ledger_rows('rec', f, tl)
+            raise AssertionError('a drops line of an unknown kind must stop the gate')
+        except GaugeStop:
+            pass
         # a drop line without `held` stops the gauge (PLAN 0b-1 3.3), there is no path for an older binary
         open(f, 'w').write(json.dumps(dict(kind='drop', rule='strip-held', text='a', rows=1, drops_at=[1500], unshown=True)))
         for reader in (lambda: ledger_rows('rec', f, tl), lambda: read_whole(f)):
@@ -781,6 +878,40 @@ def self_test():
             pass
         else:
             raise AssertionError('a check row inside the header-to-cut window must fail loud')
+    # a scroll-back redraw row inside the window asks nothing of the transcript (its holder is in the output): it is
+    # left out of the window test, and is counted per recording. before_cut still decides its column: a window row lies at
+    # or after the cut time, so it stays a scrollback-redraw row. Any other kind there still fails.
+    redraw_in = ['listed: scrollback-redraw: Bash(x) holder seq 90 [seq 100, time 423325.000]']
+    r4w = [dict(name='rec_0to19ot.cast', line='check: wrong 0 scrollback-redraw 1', lossy=[], problems=[],
+                listing=check_rows('rec_0to19ot.cast', redraw_in), **boundary(4079))]
+    apply_cut(r4w)
+    assert r4w[0]['window_redraw'] == 1 and r4w[0]['cut'] == 0, r4w[0]
+    assert [x['column'] for x in r4w[0]['listing']] == ['scrollback-redraw'] and ' scrollback-redraw 1' in r4w[0]['line'], r4w[0]
+    assert verify(r4w) == [], verify(r4w)
+    assert res[0]['window_redraw'] == 0, res[0]
+    # a redraw before the cut: its listed line moves to no-transcript and the check line falls, its drops record is never
+    # cut. The tie and the ledger count go by the rule, so the record still finds its line.
+    import tempfile, os
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, 'drops.jsonl')
+        open(f, 'w').write(json.dumps(dict(kind='scrollback-redraw', text='y z', time=2500, seq=2, holder_seq=0)) + '\n')
+        cut_lr = ledger_rows('rec_0to19ot.cast', f, [(2500, 2)])
+    before = check_rows('rec_0to19ot.cast', ['listed: scrollback-redraw: y z holder seq 0 [seq 2, time 2.500]'])
+    rb = [dict(name='rec_0to19ot.cast', line='check: wrong 0 scrollback-redraw 1', lossy=[], problems=[], silent={},
+               listing=cut_lr + before, **boundary(4079))]
+    apply_cut(rb)
+    assert rb[0]['cut'] == 1 and ' scrollback-redraw 0' in rb[0]['line'], rb[0]
+    assert verify(rb) == [], verify(rb)
+    rb[0]['listing'] = cut_lr + [dict(before[0], holder=1)]
+    assert any('drops records (seq, holder) [(2, 0)] and listed lines [(2, 1)] differ' in q for q in verify(rb)), verify(rb)
+    mixed = redraw_in + ['listed: unverified: Tool Bash(y) [seq 101, time 423326.000]']
+    try:
+        apply_cut([dict(name='rec_0to19ot.cast', line='check: wrong 0 unverified 1 scrollback-redraw 1', lossy=[], problems=[],
+                        listing=check_rows('rec_0to19ot.cast', mixed), **boundary(4079))])
+    except CutError as e:
+        assert ' 1 check rows ' in str(e), e
+    else:
+        raise AssertionError('another kind inside the window must still fail loud next to an exempt redraw row')
     assert [x['column'] for x in res[0]['listing']] == ['no-transcript', 'wrong', 'wrong', 'missing'], res[0]['listing']
     assert ' wrong 2 ' in res[0]['line'] and ' missing 1 ' in res[0]['line'], res[0]['line']
     assert verify(res) == [], verify(res)                           # counters and rows still reach each other
@@ -914,6 +1045,12 @@ def self_test():
     assert parse_refused(['check: x', 'refused before-session 3']) == {'before-session': 3}
     assert parse_refused(['check: x', 'refused before-session 3 after-recording 2']) == {'before-session': 3, 'after-recording': 2}
     assert parse_refused(['check: x']) is None and parse_refused(['refused before-session 1', 'refused before-session 1']) is None
+    for odd in ('refused before-session 1 outside-window 2', 'refused before-session 1 after-recording x'):
+        try:
+            parse_refused(['check: x', odd])
+        except UnknownPart:
+            continue
+        raise AssertionError(f'a refused line with an unknown or unread part must fail: {odd}')
     # every refused item is a listed row, after its nearest held item: it is never cut
     rl = ['listed: refused-before-session: call Bash(make two) [not held] [after seq 1, time 9.000]',
           'listed: refused-before-session: prompt go on [held by seq 7] [after seq 2, time 10.000]']
@@ -923,6 +1060,39 @@ def self_test():
     assert verify(res10) == [], verify(res10)
     assert verify([dict(res10[0], refused={'before-session': 3})]), 'a refused count without its rows must fail verify'
     assert verify([dict(res10[0], refused=None)]), 'a run without its refused line must fail verify'
+    # P1d after-end half: each part of the refused line has its own listed rows, checked on its own
+    rl11 = rl[:1] + ['listed: refused-after-recording: answer late words [held by seq 2 in pass 1, margin 601.000] [after seq 2, time 9.000] fields held-after-file-end to missing-left-out/after-recording']
+    res11 = [dict(name='x_0tabc.cast', line='check: wrong 0 duplicates 0 missing 0', lossy=[], listing=check_rows('x_0tabc.cast', rl11),
+                  refused={'before-session': 1, 'after-recording': 1})]
+    assert [x['column'] for x in res11[0]['listing']] == ['refused-before-session', 'refused-after-recording']
+    assert verify(res11) == [], verify(res11)
+    assert verify([dict(res11[0], refused={'before-session': 1, 'after-recording': 2})]), 'an after-recording count without its rows must fail'
+    assert verify([dict(res11[0], refused={'before-session': 1})]), 'after-recording rows without their part must fail'
+    assert verify([dict(res11[0], refused={'before-session': 2, 'after-recording': 0})]), 'rows of one part never count for the other'
+    # P1d after-end half: the moved pairings line after the refused line, one row per moved pairing and per changed fate
+    assert parse_moved(['check: x', 'refused before-session 0 after-recording 1', 'moved pairings 2 changed fates 1 changed items 4 passes 2']) == {'pairings': 2, 'fates': 1, 'items': 4, 'passes': 2}
+    assert parse_moved(['check: x', 'refused before-session 0']) is None
+    for odd in ('moved pairings 2', 'moved pairings 2 changed fates x changed items 0 passes 1', 'moved pairings 1 changed fates 0 changed items 0 passes 2 rounds 1', 'moved pairings 2 changed fates 1 passes 2'):
+        try:
+            parse_moved(['check: x', odd])
+        except UnknownPart:
+            continue
+        raise AssertionError(f'a moved pairings line with an unknown or unread part must fail: {odd}')
+    mv = ['listed: moved-pairing: Gap from 3 to 1, cause refused item 3 [seq 3, time 30.500] fields none to none',
+          'listed: changed-fate: Gap cause dropped late candidate 5 [seq 4, time 31.500] fields none to wrong',
+          'listed: changed-item: answer invented words [item 1] [after seq 1, time 10.000] fields missing to none']
+    res12 = [dict(res11[0], listing=check_rows('x_0tabc.cast', rl11 + mv), moved={'pairings': 1, 'fates': 1, 'items': 1, 'passes': 2})]
+    assert [x['column'] for x in res12[0]['listing']][-3:] == ['moved-pairing', 'changed-fate', 'changed-item'], res12[0]['listing']
+    assert verify(res12) == [], verify(res12)
+    # every row of the three kinds closes with the check fields its entry leaves and enters, the position stays readable
+    got = [(x['column'], x['seq'], x['after'], x.get('fields')) for x in res12[0]['listing'][1:]]
+    assert got == [('refused-after-recording', 2, True, ('held-after-file-end', 'missing-left-out/after-recording')),
+                   ('moved-pairing', 3, False, ('none', 'none')), ('changed-fate', 4, False, ('none', 'wrong')),
+                   ('changed-item', 1, True, ('missing', 'none'))], got
+    assert verify([dict(res12[0], moved={'pairings': 0, 'fates': 1, 'items': 1, 'passes': 2})]), 'a moved-pairing row without its count must fail'
+    assert verify([dict(res12[0], moved={'pairings': 1, 'fates': 0, 'items': 1, 'passes': 2})]), 'a changed-fate row without its count must fail'
+    assert verify([dict(res12[0], moved={'pairings': 1, 'fates': 1, 'items': 0, 'passes': 2})]), 'a changed-item row without its count must fail'
+    assert verify([dict(res12[0], moved=None)]), 'moved rows without a moved pairings line must fail'
     # a recording without a cut is untouched
     other = [dict(name='x_0tabc.cast', line=res[0]['line'], lossy=[], listing=check_rows('x_0tabc.cast', lines))]
     apply_cut(other); assert 'cut' not in other[0] and 'wrong 2' in other[0]['line']

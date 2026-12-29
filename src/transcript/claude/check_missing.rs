@@ -178,6 +178,21 @@ impl Fate {
             Fate::SharedHead { .. } => "missing_one_of_shared_head",
         }
     }
+
+    /// The check-line columns the item lands in, as `missing` below counts it, comma-joined.
+    pub(super) fn columns(self) -> &'static str {
+        match self {
+            Fate::Missing { pre_start: false } => "missing",
+            Fate::Missing { pre_start: true } | Fate::SharedHead { first: true, .. } => {
+                "missing,missing-left-out/counted-proven-on-screen"
+            }
+            Fate::PreStartUnproven | Fate::SharedHead { first: false, .. } => "pre-start-unproven",
+            Fate::AfterRecordingUnproven => "after-recording-unproven",
+            Fate::NeverDrawn => "missing-left-out/never-drawn",
+            Fate::GroupRun => "missing-left-out/group-run",
+            Fate::AfterRecording => "missing-left-out/after-recording",
+        }
+    }
 }
 
 /// The fate of every item, `None` when a turn or an unclassified gap holds it (`covered`).

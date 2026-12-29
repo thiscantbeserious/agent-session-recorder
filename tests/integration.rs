@@ -159,6 +159,8 @@ mod transcript_overlay_drop_test;
 mod transcript_overlay_scroll_test;
 #[path = "integration/transcript_overlay_store_test.rs"]
 mod transcript_overlay_store_test;
+#[path = "integration/transcript_scrollback_redraw_test.rs"]
+mod transcript_scrollback_redraw_test;
 
 #[path = "integration/transcript_skipped_strip_test.rs"]
 mod transcript_skipped_strip_test;
@@ -542,6 +544,9 @@ mod transcript_check_missing_test;
 mod transcript_gate_listing_test;
 #[path = "integration/update_boundary_test.rs"]
 mod update_boundary_test;
+
+#[path = "integration/transcript_same_row_test.rs"]
+mod transcript_same_row_test;
 
 #[path = "integration/transcript_progress_page_test.rs"]
 mod transcript_progress_page_test;

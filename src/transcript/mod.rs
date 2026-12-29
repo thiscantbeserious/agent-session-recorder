@@ -8,14 +8,18 @@ mod entry;
 mod ledger;
 mod replay;
 mod report;
+mod same_row;
 
 pub use block::{Block, BlockKind, Parsed, Repeat, Row, RowAccount, ToolState};
 pub use check_report::{CheckReport, LineIds};
 pub use entry::{ms_from_secs, write_jsonl, Entry, GapReason, PlainGap, Role, TurnRole};
-pub use ledger::{CallCount, CallKey, ChromeRule, Counts, DropLog, Finished, Ledger, Unshown};
+pub use ledger::{
+    CallCount, CallKey, ChromeRule, Counts, DropLog, Finished, Ledger, ScrollbackDrop, Unshown,
+};
 
 pub use agent::{Agent, NextEvent, Page};
 pub use report::Report;
+pub use same_row::{same_row, RowAt};
 
 use anyhow::{bail, Context, Result};
 use std::path::Path;
@@ -48,6 +52,17 @@ impl Converted {
             &self.report.widths,
             &screen,
         )?;
+        // Scroll-back redraws left the output (decision 63): counted and listed, no failure.
+        report.scrollback_redraw = self.report.scrollback_redraw.len() as u64;
+        for d in &self.report.scrollback_redraw {
+            let head: String = d.text.chars().take(70).collect();
+            report.listed.push(format!(
+                "listed: scrollback-redraw: {head} holder seq {} [seq {}, time {:.3}]",
+                d.holder_seq,
+                d.seq,
+                d.time_ms as f64 / 1000.0
+            ));
+        }
         report.erased_unsettled = self.report.erased_unsettled;
         report.overwritten_vanished = self.report.overwritten_vanished;
         Ok(report)

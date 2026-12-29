@@ -104,10 +104,11 @@ fn on_a_clamped_cast_an_item_past_the_lower_end_is_after_recording_unproven() {
 }
 
 #[test]
-fn control_an_unclamped_cast_keeps_its_end_and_leaves_both_out_as_after_recording() {
+fn control_an_unclamped_cast_keeps_its_end_and_leaves_all_three_out_as_after_recording() {
+    // The prompt stamped 4,900 s past the end loses its hold (P1d after-end half) and joins the two answers.
     let r = run(&kite_rows(), &kites(), false);
     assert_eq!(r.missing, 0, "{:?}", r.problems);
-    assert_eq!(left_out(&r), 2, "{:?}", r.missing_excluded);
+    assert_eq!(left_out(&r), 3, "{:?}", r.missing_excluded);
     assert_eq!(r.after_recording_unproven, 0, "{}", r.line());
 }
 
@@ -279,22 +280,23 @@ fn the_end_note_names_the_file_time_as_the_upper_end_of_a_clamped_cast() {
 }
 
 #[test]
-fn a_hold_stamped_601_s_past_the_file_time_is_left_out_of_the_lower_end_and_listed() {
+fn a_hold_stamped_601_s_past_the_file_time_is_refused_and_leaves_the_lower_end() {
     let r = run_filed(&kite_rows(), &kites(), 5_000 - 601);
     assert!(
-        r.listed
-            .iter()
-            .any(|l| l == "listed: held-after-file-end: item 2 held at seq 3, margin 601.000 s"),
+        r.listed.iter().any(|l| l.starts_with(
+            "listed: refused-after-recording: prompt pick the blue kite [held by seq 3 in pass 1, margin 601.000] [after seq "
+        )),
         "{:?}",
         r.listed
     );
+    assert_eq!(r.held_after_file_end, 0, "{}", r.line());
     let note = r.end_note.clone().unwrap_or_default();
     assert!(
         note.starts_with("recording end: clamped, lower 100.000 s, set by the header,"),
         "{note}"
     );
     assert_eq!(r.missing, 0, "{:?}", r.problems);
-    assert_eq!(left_out(&r), 2, "{}", r.line());
+    assert_eq!(left_out(&r), 3, "{}", r.line());
 }
 
 #[test]
@@ -409,11 +411,11 @@ fn cover_of(r: &CheckReport, what: &str) -> serde_json::Value {
 /// new one three days in, the file was last written at 1,000 s. The answer at 2,000 s is held by a
 /// row drawn inside its session but stamped past the floor of the file time, the call of the new
 /// session is held by a row drawn before that session started. Neither rule hides the other's
-/// result on the same cast: the pre-session row holds nothing and the late hold is the one listed
-/// as held-after-file-end, it stays a hold but leaves the lower end unmoved.
+/// result on the same cast: the pre-session row holds nothing and the late hold is refused (the
+/// after-end half of P1d part 2), the answer lands in after-recording and the lower end is unmoved.
 #[test]
-fn on_a_clamped_cast_with_two_sessions_a_pre_session_row_holds_nothing_and_a_late_hold_is_held_after_file_end(
-) {
+fn on_a_clamped_cast_with_two_sessions_a_pre_session_row_holds_nothing_and_a_late_hold_is_refused()
+{
     const OLD: &str = "aaaaaaaa-1111-4111-8111-111111111111";
     const NEW: &str = "bbbbbbbb-2222-4222-8222-222222222222";
     const D: i64 = 3 * 86_400;
@@ -443,23 +445,20 @@ fn on_a_clamped_cast_with_two_sessions_a_pre_session_row_holds_nothing_and_a_lat
         "{:?}",
         r.coverage
     );
-    assert_eq!(
-        cover_of(&r, "lanterns are lit")["how"],
-        "turn",
-        "{:?}",
-        r.coverage
-    );
+    let answer = cover_of(&r, "lanterns are lit");
+    assert_eq!(answer["how"], "none", "{:?}", r.coverage);
+    assert_eq!(answer["reason"], "after_recording", "{:?}", r.coverage);
     let late: Vec<&String> = r
         .listed
         .iter()
-        .filter(|l| l.starts_with("listed: held-after-file-end:"))
+        .filter(|l| l.starts_with("listed: refused-after-recording:"))
         .collect();
     assert_eq!(late.len(), 1, "{:?}", r.listed);
     assert!(
-        late[0].ends_with("held at seq 2, margin 1000.000 s"),
+        late[0].contains(" [held by seq 2 in pass 1, margin 1000.000] [after seq "),
         "{late:?}"
     );
-    assert_eq!(r.held_after_file_end, 1, "{}", r.line());
+    assert_eq!(r.held_after_file_end, 0, "{}", r.line());
     let note = r.end_note.clone().unwrap_or_default();
     assert!(
         note.starts_with(
@@ -467,8 +466,7 @@ fn on_a_clamped_cast_with_two_sessions_a_pre_session_row_holds_nothing_and_a_lat
         ),
         "{note}"
     );
-    // Not refused yet (the after-end half of P1d part 2 refuses it): the hold stays, it only
-    // leaves the lower end, which is the one the recording has without that hold.
+    // The refused hold leaves the lower end where the recording has it without that row.
     let without = [rows[0].clone(), rows[2].clone()];
     let bare = run_filed(&without, &lines, 1_000);
     assert_eq!(bare.end_note, r.end_note, "{:?}", bare.listed);

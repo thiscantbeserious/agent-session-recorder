@@ -3,8 +3,8 @@
 //! candidate any of whose items starts later than the row's draw time is dropped.
 
 use crate::helpers::transcript_lines::*;
-use agr::transcript::claude::{check_against, CheckReport};
-use agr::transcript::{Entry, TurnRole};
+use agr::transcript::claude::{check_against, check_against_clock, CheckReport};
+use agr::transcript::{Clock, Entry, TurnRole};
 use serde_json::{json, Value};
 
 /// An earlier session, started before the recording.
@@ -448,4 +448,600 @@ fn a_refused_item_stamped_after_the_recording_end_is_marked_with_its_margin() {
         "{}",
         got[0]
     );
+}
+
+/// The `refused-after-recording` lines (PLAN P1d after-end half): one per item stamped more than
+/// 600 s past the upper end of the recording, which no row may hold.
+fn refused_late(r: &CheckReport) -> Vec<&String> {
+    r.listed
+        .iter()
+        .filter(|l| l.starts_with("listed: refused-after-recording: "))
+        .collect()
+}
+
+/// The check runs to four days after the start: an answer stamped `past` seconds after that end.
+fn late_answer(past: i64) -> (Vec<Entry>, Vec<String>) {
+    let lines = vec![
+        typed("go", 1),
+        assistant_text("The harbour lights came on late.", 4 * DAY + past),
+    ];
+    let rows = vec![
+        at(1, 1, TurnRole::User, "go"),
+        at(
+            2,
+            4 * DAY - 5,
+            TurnRole::Assistant,
+            "The harbour lights came on late.",
+        ),
+    ];
+    (rows, lines)
+}
+
+#[test]
+fn a_row_holding_an_item_stamped_601_s_past_the_end_holds_nothing_and_the_item_is_refused() {
+    let (rows, lines) = late_answer(601);
+    let r = check(&rows, &lines);
+    // Two rows, one per entry: the item leaves held-after-file-end, its turn enters wrong.
+    assert!(
+        r.listed
+            .iter()
+            .any(|l| l.starts_with("listed: refused-after-recording: ")
+                && l.ends_with(" fields held-after-file-end to missing-left-out/after-recording")),
+        "{:?}",
+        r.listed
+    );
+    assert!(
+        r.listed.iter().any(|l| l
+            == "listed: changed-fate: Assistant cause refused item 1 [seq 2, time 345595.500] fields answers to wrong"),
+        "{:?}",
+        r.listed
+    );
+    // The row that showed it has nothing left to hold: an honest no match.
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.starts_with("no match: Assistant The harbour lights came on late. [seq 2,")),
+        "{:?}",
+        r.problems
+    );
+    let answer = cover(&r, "harbour lights");
+    assert_eq!(answer["how"], "none", "{answer}");
+    assert_eq!(answer["reason"], "after_recording", "{answer}");
+    let got = refused_late(&r);
+    assert_eq!(got.len(), 1, "{:?}", r.listed);
+    assert!(
+        got[0].starts_with("listed: refused-after-recording: answer ")
+            && got[0].contains(" [held by seq 2 in pass 1, margin 601.000] [after seq "),
+        "{}",
+        got[0]
+    );
+    assert_eq!(
+        r.refused_line(),
+        "refused before-session 0 after-recording 1"
+    );
+}
+
+#[test]
+fn a_row_holding_an_item_stamped_599_s_past_the_end_keeps_it() {
+    let (rows, lines) = late_answer(599);
+    let r = check(&rows, &lines);
+    assert_eq!(
+        cover(&r, "harbour lights")["how"],
+        "turn",
+        "{:?}",
+        r.coverage
+    );
+    assert!(refused_late(&r).is_empty(), "{:?}", r.listed);
+    assert_eq!(
+        r.refused_line(),
+        "refused before-session 0 after-recording 0"
+    );
+}
+
+/// A clamped cast: the floor runs from the time the file was last written, here one day in.
+fn clamped(rows: &[Entry], lines: &[String], file_end: Option<i64>) -> CheckReport {
+    let clock = Clock {
+        start_ms: START_MS,
+        end_ms: START_MS + 4 * DAY * 1000,
+        clamped: true,
+        file_end_ms: file_end.map(|s| START_MS + s * 1000),
+        ..Clock::default()
+    };
+    check_against_clock(rows, &lines.concat(), &clock, &[], "").unwrap()
+}
+
+#[test]
+fn on_a_clamped_cast_the_floor_runs_from_the_file_time() {
+    let lines = [
+        typed("go", 1),
+        assistant_text("The ferry left at noon.", DAY + 601),
+        assistant_text("The gulls stayed on the roof.", DAY + 599),
+    ];
+    let rows = [
+        at(1, 1, TurnRole::User, "go"),
+        at(2, 10, TurnRole::Assistant, "The ferry left at noon."),
+        at(3, 20, TurnRole::Assistant, "The gulls stayed on the roof."),
+    ];
+    let r = clamped(&rows, &lines, Some(DAY));
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.starts_with("no match: Assistant The ferry left at noon. [seq 2,")),
+        "{:?}",
+        r.problems
+    );
+    assert_eq!(cover(&r, "ferry left")["how"], "none", "{:?}", r.coverage);
+    assert_eq!(cover(&r, "gulls stayed")["how"], "turn", "{:?}", r.coverage);
+    let got = refused_late(&r);
+    assert_eq!(got.len(), 1, "{:?}", r.listed);
+    assert!(
+        got[0].starts_with("listed: refused-after-recording: answer ")
+            && got[0].contains(" [held by seq 2 in pass 1, margin 601.000] [after seq "),
+        "{}",
+        got[0]
+    );
+    assert_eq!(r.held_after_file_end, 0, "{}", r.line());
+}
+
+#[test]
+fn on_a_clamped_cast_without_a_file_time_nothing_is_refused_after_the_end() {
+    let lines = [
+        typed("go", 1),
+        assistant_text("The ferry left at noon.", 9 * DAY),
+    ];
+    let rows = [
+        at(1, 1, TurnRole::User, "go"),
+        at(2, 10, TurnRole::Assistant, "The ferry left at noon."),
+    ];
+    let r = clamped(&rows, &lines, None);
+    assert_eq!(cover(&r, "ferry left")["how"], "turn", "{:?}", r.coverage);
+    assert!(refused_late(&r).is_empty(), "{:?}", r.listed);
+}
+
+/// Item 840 of the measure in small: a row drawn before the session started is refused the item,
+/// a later row inside the session holds it, but the item is stamped past the end + 600 s.
+#[test]
+fn an_item_refused_before_its_session_and_then_held_past_the_end_is_listed_once_in_each_part() {
+    let lines = [
+        of(OLD, typed("go", 1)),
+        of(NEW, typed("one more pass", 2 * DAY)),
+        of(
+            NEW,
+            assistant_text("Late words of a later session.", 5 * DAY),
+        ),
+    ];
+    let rows = [
+        at(1, 1, TurnRole::User, "go"),
+        gap_at(2, DAY, "Late words of a later session."),
+        at(3, 2 * DAY, TurnRole::User, "one more pass"),
+        gap_at(4, 3 * DAY, "Late words of a later session."),
+    ];
+    let r = check(&rows, &lines);
+    assert_eq!(refused(&r).len(), 1, "{:?}", r.listed);
+    assert_eq!(refused_late(&r).len(), 1, "{:?}", r.listed);
+    assert_eq!(
+        cover(&r, "later session")["how"],
+        "none",
+        "{:?}",
+        r.coverage
+    );
+    assert_eq!(
+        r.refused_line(),
+        "refused before-session 1 after-recording 1"
+    );
+}
+
+#[test]
+fn an_item_stamped_past_the_end_that_no_row_tried_to_hold_is_not_listed_refused() {
+    let lines = [
+        typed("go", 1),
+        assistant_text("The harbour lights came on late.", 4 * DAY + 601),
+    ];
+    let r = check(&[at(1, 1, TurnRole::User, "go")], &lines);
+    assert_eq!(
+        cover(&r, "harbour lights")["reason"],
+        "after_recording",
+        "{:?}",
+        r.coverage
+    );
+    assert!(refused_late(&r).is_empty(), "{:?}", r.listed);
+    assert_eq!(
+        r.refused_line(),
+        "refused before-session 0 after-recording 0"
+    );
+}
+
+#[test]
+fn a_hold_that_would_move_to_another_late_item_is_refused_unlisted_in_a_final_second_pass() {
+    // Two equal answers, both stamped past the end + 600 s: pass 1 holds the first, which is
+    // listed. Pass 2 refuses every item past the end + 600 s, so the row never holds the second,
+    // the second is not listed, and no third pass runs.
+    let lines = [
+        typed("go", 1),
+        assistant_text("The tide is out again.", 4 * DAY + 700),
+        assistant_text("The tide is out again.", 4 * DAY + 800),
+    ];
+    let rows = [
+        at(1, 1, TurnRole::User, "go"),
+        at(
+            2,
+            4 * DAY - 5,
+            TurnRole::Assistant,
+            "The tide is out again.",
+        ),
+    ];
+    let r = check(&rows, &lines);
+    let late = refused_late(&r);
+    assert_eq!(late.len(), 1, "{:?}", r.listed);
+    assert!(
+        late[0].contains("[held by seq 2 in pass 1, margin 700.000]")
+            && late[0].ends_with(" fields held-after-file-end to missing-left-out/after-recording"),
+        "{}",
+        late[0]
+    );
+    let changed: Vec<&String> = r
+        .listed
+        .iter()
+        .filter(|l| l.starts_with("listed: changed-fate: "))
+        .collect();
+    assert_eq!(
+        changed,
+        ["listed: changed-fate: Assistant cause refused item 1 [seq 2, time 345595.500] fields answers to wrong"],
+        "{:?}",
+        r.listed
+    );
+    assert!(
+        r.coverage
+            .iter()
+            .filter(|l| l.contains("tide is out"))
+            .all(|l| l.contains("\"how\":\"none\"")),
+        "{:?}",
+        r.coverage
+    );
+    assert_eq!(
+        r.refused_line(),
+        "refused before-session 0 after-recording 1"
+    );
+    assert_eq!(
+        r.moved_line(),
+        "moved pairings 0 changed fates 1 changed items 0 passes 2"
+    );
+}
+
+#[test]
+fn a_gap_freed_from_a_refused_late_item_that_pairs_with_an_earlier_one_is_a_moved_pairing() {
+    // The first pass gives the gap the late answer, the rematch the earlier equal one.
+    let lines = [
+        typed("go", 1),
+        assistant_text("The tide is out again.", 10),
+        typed("next", 20),
+        assistant_text("The tide is out again.", 4 * DAY + 700),
+    ];
+    let rows = [
+        at(1, 1, TurnRole::User, "go"),
+        at(2, 20, TurnRole::User, "next"),
+        gap_at(3, 30, "The tide is out again."),
+    ];
+    let r = check(&rows, &lines);
+    let moved: Vec<&String> = r
+        .listed
+        .iter()
+        .filter(|l| l.starts_with("listed: moved-pairing: "))
+        .collect();
+    assert_eq!(
+        moved,
+        ["listed: moved-pairing: Gap from 3 to 1, cause refused item 3 [seq 3, time 30.500] fields none to none"],
+        "{:?}",
+        r.listed
+    );
+    assert_eq!(refused_late(&r).len(), 1, "{:?}", r.listed);
+}
+
+#[test]
+fn an_item_whose_own_column_changes_after_the_rematch_gets_a_changed_item_row() {
+    // The earlier equal answer is missing in pass 1 and held by the gap in pass 2. The refused
+    // late answer gets no changed-item row, its refused row carries it.
+    let lines = [
+        typed("go", 1),
+        assistant_text("The tide is out again.", 10),
+        typed("next", 20),
+        assistant_text("The tide is out again.", 4 * DAY + 700),
+    ];
+    let rows = [
+        at(1, 1, TurnRole::User, "go"),
+        at(2, 20, TurnRole::User, "next"),
+        gap_at(3, 30, "The tide is out again."),
+    ];
+    let r = check(&rows, &lines);
+    let changed: Vec<&String> = r
+        .listed
+        .iter()
+        .filter(|l| l.starts_with("listed: changed-item: "))
+        .collect();
+    assert_eq!(changed.len(), 1, "{:?}", r.listed);
+    assert!(
+        changed[0].starts_with("listed: changed-item: answer ")
+            && changed[0].contains(" [item 1] [after seq ")
+            && changed[0].ends_with(" fields missing to none"),
+        "{}",
+        changed[0]
+    );
+    assert!(
+        r.moved_line().ends_with(" changed items 1 passes 2"),
+        "{}",
+        r.moved_line()
+    );
+}
+
+#[test]
+fn without_a_refused_late_hold_no_pairing_moves() {
+    let (rows, lines) = late_answer(599);
+    let r = check(&rows, &lines);
+    assert!(
+        !r.listed
+            .iter()
+            .any(|l| l.starts_with("listed: moved-pairing: ")),
+        "{:?}",
+        r.listed
+    );
+}
+
+#[test]
+fn a_gap_whose_items_stay_but_whose_fate_changes_after_the_rematch_is_listed() {
+    // In the first pass the gap duplicates the turn that holds the late answer, after the rematch
+    // nothing holds it: same items (none), another fate.
+    let (mut rows, lines) = late_answer(601);
+    rows.push(gap_at(3, 4 * DAY - 3, "The harbour lights came on late."));
+    let r = check(&rows, &lines);
+    let changed: Vec<&String> = r
+        .listed
+        .iter()
+        .filter(|l| l.starts_with("listed: changed-fate: "))
+        .collect();
+    assert_eq!(
+        changed,
+        [
+            "listed: changed-fate: Assistant cause refused item 1 [seq 2, time 345595.500] fields answers to wrong",
+            "listed: changed-fate: Gap cause dropped late candidate 1 [seq 3, time 345597.500] fields duplicates to none"
+        ],
+        "{:?}",
+        r.listed
+    );
+}
+
+#[test]
+fn a_rematch_starts_fresh_only_the_refused_hold_and_its_row_differ_from_one_pass() {
+    // An unrelated unmatched prompt is in both runs: it must show once, and every counter the
+    // refusal does not touch equals the run where nothing is refused (599 s).
+    let (mut rows, mut lines) = late_answer(601);
+    rows.insert(1, at(9, 2, TurnRole::User, "a prompt nobody typed"));
+    lines.push(typed("unrelated words", 3));
+    let late = check(&rows, &lines);
+    let (mut rows, mut lines) = late_answer(599);
+    rows.insert(1, at(9, 2, TurnRole::User, "a prompt nobody typed"));
+    lines.push(typed("unrelated words", 3));
+    let single = check(&rows, &lines);
+    // The check line without the two counters the refusal moves: answers matched and wrong.
+    let counts = |line: &str| -> Vec<String> {
+        let words: Vec<&str> = line.split(' ').collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < words.len() {
+            if words[i] == "answers" || words[i] == "wrong" {
+                i += 2;
+            } else {
+                out.push(words[i].to_string());
+                i += 1;
+            }
+        }
+        out
+    };
+    assert_eq!(counts(&late.line()), counts(&single.line()));
+    let unrelated = |r: &CheckReport| {
+        r.problems
+            .iter()
+            .filter(|p| p.contains("a prompt nobody typed"))
+            .count()
+    };
+    assert_eq!(
+        (unrelated(&late), unrelated(&single)),
+        (1, 1),
+        "{:?}",
+        late.problems
+    );
+    assert_eq!(
+        late.problems.len(),
+        single.problems.len() + 1,
+        "{:?}",
+        late.problems
+    );
+}
+
+/// The check-line columns of a report, the missing-left-out reasons as `missing-left-out/<reason>`.
+fn columns(r: &CheckReport) -> std::collections::BTreeMap<String, i64> {
+    let line = r.line();
+    let words: Vec<&str> = line.split(' ').collect();
+    let mut out = std::collections::BTreeMap::new();
+    for pair in words.windows(2) {
+        // `answers 3/4`: the matched part is the field, the total does not move.
+        let matched = pair[1].split('/').next().unwrap_or_default();
+        if let Ok(n) = matched.parse::<i64>() {
+            out.insert(pair[0].to_string(), n);
+        }
+    }
+    for (reason, n) in &r.missing_excluded {
+        out.insert(format!("missing-left-out/{reason}"), *n as i64);
+    }
+    out
+}
+
+/// Every column change between the run without the refusal (`single`, the late item at 599 s,
+/// plus one held-after-file-end per refused row) and the run with it (`late`) is carried by the
+/// fields of the refused, moved-pairing, changed-fate and changed-item rows, nothing left over.
+fn assert_carried(single: &CheckReport, late: &CheckReport) {
+    let mut want = std::collections::BTreeMap::new();
+    let (a, b) = (columns(single), columns(late));
+    for k in a.keys().chain(b.keys()) {
+        let d = b.get(k).unwrap_or(&0) - a.get(k).unwrap_or(&0);
+        want.insert(k.clone(), d);
+    }
+    *want.entry("held-after-file-end".to_string()).or_default() -= refused_late(late).len() as i64;
+    let mut got: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for l in &late.listed {
+        let Some((_, tail)) = l.rsplit_once(" fields ") else {
+            continue;
+        };
+        let (from, to) = tail.split_once(" to ").unwrap();
+        for (side, sign) in [(from, -1), (to, 1)] {
+            for k in side.split(',').filter(|k| *k != "none") {
+                *got.entry(k.to_string()).or_default() += sign;
+            }
+        }
+    }
+    want.retain(|_, v| *v != 0);
+    got.retain(|_, v| *v != 0);
+    assert_eq!(got, want, "{:?}", late.listed);
+}
+
+#[test]
+fn the_rows_carry_every_column_change_of_the_rematch_also_repeats_and_item_placed_lines() {
+    // Three gaps on two equal answers: after the rematch all three hold the earlier one, its two
+    // gap copies are lines at the item, not at an entry.
+    let run = |past: i64| {
+        let lines = [
+            typed("go", 1),
+            assistant_text("The tide is out again.", 10),
+            typed("next", 20),
+            assistant_text("The tide is out again.", 4 * DAY + past),
+        ];
+        let rows = [
+            at(1, 1, TurnRole::User, "go"),
+            at(2, 20, TurnRole::User, "next"),
+            gap_at(3, 30, "The tide is out again."),
+            gap_at(4, 31, "The tide is out again."),
+            gap_at(5, 32, "The tide is out again."),
+        ];
+        check(&rows, &lines)
+    };
+    let late = run(700);
+    assert_carried(&run(599), &late);
+    // Each gap that held the late answer in pass 1 moved, not only the last one placed.
+    let moved = late
+        .listed
+        .iter()
+        .filter(|l| l.starts_with("listed: moved-pairing: Gap from 3 to 1, cause refused item 3 "))
+        .count();
+    assert_eq!(moved, 3, "{:?}", late.listed);
+    // The late answer held by a turn, two gaps that duplicate it.
+    let run = |past: i64| {
+        let (mut rows, lines) = late_answer(past);
+        rows.push(gap_at(3, 4 * DAY - 3, "The harbour lights came on late."));
+        rows.push(gap_at(4, 4 * DAY - 2, "The harbour lights came on late."));
+        check(&rows, &lines)
+    };
+    assert_carried(&run(599), &run(601));
+    // The late answer held by two gaps and no turn: its gap copy goes with the refusal.
+    let run = |past: i64| {
+        let lines = [
+            typed("go", 1),
+            assistant_text("The harbour lights came on late.", 4 * DAY + past),
+        ];
+        let rows = [
+            at(1, 1, TurnRole::User, "go"),
+            gap_at(2, 4 * DAY - 3, "The harbour lights came on late."),
+            gap_at(3, 4 * DAY - 2, "The harbour lights came on late."),
+        ];
+        check(&rows, &lines)
+    };
+    let (single, late) = (run(599), run(601));
+    assert_eq!(single.gap_copies_no_turn, 1, "{}", single.line());
+    assert_carried(&single, &late);
+}
+
+/// The listed rows of one kind.
+fn rows_of<'r>(r: &'r CheckReport, kind: &str) -> Vec<&'r String> {
+    r.listed.iter().filter(|l| l.starts_with(kind)).collect()
+}
+
+#[test]
+fn a_turn_that_loses_a_refused_call_or_prompt_names_tools_or_prompts_in_its_fields() {
+    let lines = [
+        typed("go", 1),
+        bash("t1", "make lanterns", 4 * DAY + 700),
+        tool_result("t1", 4 * DAY + 701),
+    ];
+    let rows = [
+        at(1, 1, TurnRole::User, "go"),
+        at(2, 4 * DAY - 5, TurnRole::Tool, "Bash(make lanterns)"),
+    ];
+    let r = check(&rows, &lines);
+    assert_eq!(
+        rows_of(&r, "listed: changed-fate: "),
+        ["listed: changed-fate: Tool cause refused item 1 [seq 2, time 345595.500] fields tools to wrong"],
+        "{:?}",
+        r.listed
+    );
+    let lines = [typed("go", 1), typed("one more pass", 4 * DAY + 700)];
+    let rows = [
+        at(1, 1, TurnRole::User, "go"),
+        at(2, 4 * DAY - 5, TurnRole::User, "one more pass"),
+    ];
+    let r = check(&rows, &lines);
+    assert_eq!(
+        rows_of(&r, "listed: changed-fate: "),
+        ["listed: changed-fate: User cause refused item 1 [seq 2, time 345595.500] fields prompts to wrong"],
+        "{:?}",
+        r.listed
+    );
+}
+
+#[test]
+fn a_group_row_that_loses_two_refused_calls_names_tools_twice() {
+    let lines = [
+        typed("go", 1),
+        bash("t1", "make lanterns", 4 * DAY + 700),
+        tool_result("t1", 4 * DAY + 701),
+        bash("t2", "make kites", 4 * DAY + 702),
+        tool_result("t2", 4 * DAY + 703),
+    ];
+    let rows = [
+        at(1, 1, TurnRole::User, "go"),
+        at(2, 4 * DAY - 5, TurnRole::Tool, "Ran 2 shell commands"),
+    ];
+    let r = check(&rows, &lines);
+    assert_eq!(
+        rows_of(&r, "listed: changed-fate: "),
+        ["listed: changed-fate: Tool cause refused item 1,3 [seq 2, time 345595.500] fields tools,tools to wrong"],
+        "{:?}",
+        r.listed
+    );
+}
+
+#[test]
+fn a_gap_that_carries_the_text_of_an_item_without_holding_it_is_no_pairing() {
+    // Gap 4 draws only the end of the answer: it keeps the text, it holds nothing.
+    let run = |past: i64| {
+        let text = "The tide is out again and the boats lie on the sand.";
+        let lines = [
+            typed("go", 1),
+            assistant_text(text, 10),
+            typed("next", 20),
+            assistant_text(text, 4 * DAY + past),
+        ];
+        let rows = [
+            at(1, 1, TurnRole::User, "go"),
+            at(2, 20, TurnRole::User, "next"),
+            gap_at(3, 30, text),
+            gap_at(4, 31, "the boats lie on the sand."),
+        ];
+        check(&rows, &lines)
+    };
+    let late = run(700);
+    assert_eq!(
+        rows_of(&late, "listed: moved-pairing: "),
+        ["listed: moved-pairing: Gap from 3 to 1, cause refused item 3 [seq 3, time 30.500] fields none to none"],
+        "{:?}",
+        late.listed
+    );
+    assert_carried(&run(599), &late);
 }

@@ -198,6 +198,7 @@ def run_one(agr, name, paired, loss=False, coverage=False, proof=((), None)):
         lossy=[l for l in lines if l.startswith(('rows not kept:', 'replaced rows by fate:', 'missing left out:'))],
         problems=problem_lines(lines),
         refused=gate_listing.parse_refused(lines),
+        moved=gate_listing.parse_moved(lines),
         sessions=[l for l in lines if gate_listing.is_session_line(l)],
         listing=gate_listing.check_rows(name, lines) + [dict(x, rec=name) for x in gauge_rows],
         **cut_info,
@@ -206,7 +207,7 @@ def run_one(agr, name, paired, loss=False, coverage=False, proof=((), None)):
 
 def problem_lines(lines):
     """The stderr lines of a check run that are no known line: wrong turns, duplicates, missing items."""
-    known = ('check:', 'refused ', 'rows not kept:', 'replaced rows by fate:', 'missing left out:', 'recording end:')
+    known = ('check:', 'refused ', 'moved pairings ', 'rows not kept:', 'replaced rows by fate:', 'missing left out:', 'recording end:')
     return [l for l in lines if not l.startswith(known) and not gate_listing.is_listing_line(l) and not gate_listing.is_session_line(l) and 'versions:' not in l[:12]]
 
 
@@ -294,6 +295,9 @@ def _nice_selftest():
     # P1d part 2: the refused line is a known line, never a problem
     got = problem_lines(['check: wrong 0', 'refused before-session 2', 'listed: refused-before-session: call x [not held] [after seq 1, time 1.000]', 'no match: Tool y [seq 3, time 2.000]'])
     assert got == ['no match: Tool y [seq 3, time 2.000]'], got
+    # P1d after-end half: the moved pairings line is a known line too
+    got = problem_lines(['check: wrong 0', 'refused before-session 0 after-recording 1', 'moved pairings 1', 'no match: Tool y [seq 3, time 2.000]'])
+    assert got == ['no match: Tool y [seq 3, time 2.000]'], got
     got = totals([dict(line='check: wrong 0 duplicates 0 missing 1 after-recording-unproven 4 stale-running-unproven 1 held-after-file-end 2 end-contradiction 1'), dict(line='check: missing 0 after-recording-unproven 0')])
     assert got == {'wrong': 0, 'duplicates': 0, 'missing': 1, 'held-before-session': 0, 'after-recording-unproven': 4, 'stale-running-unproven': 1, 'held-after-file-end': 2}, got
     # a cast header without a start time gives no start, never 0: the Q17 cut then fails loud instead of taking one place alone
@@ -354,7 +358,8 @@ def main():
     for r in results:
         if r.get('cut_seq') is not None:
             print(f'cut seq {r["cut_seq"]} cut time {r["cut_time"]:.3f} anchor seq {r["cut_proof"]["seq"]} anchor time {r["cut_proof"]["time"]}: '
-                  f'{r.get("cut", 0)} check rows cut (no transcript, gauge rows are never cut), check session start {r["session_start"]:.3f} '
+                  f'{r.get("cut", 0)} check rows cut (no transcript, gauge rows are never cut), '
+                  f'{r.get("window_redraw", 0)} scrollback-redraw rows left out of the window test, check session start {r["session_start"]:.3f} '
                   f'({r["session_start_diff"]:+.3f} s from the cut): {r["name"]}', file=sys.stderr)
             print(f'unchecked kinds held before the cut (upper bounds, cause group unchecked-kind-before-session): '
                   + ', '.join(f'{k} ' + ('n/a (in no count)' if v is None else f'at most {v}') for k, v in r.get('unchecked', {}).items()) + f': {r["name"]}', file=sys.stderr)
@@ -365,7 +370,7 @@ def main():
     print(f'{"class":32} {"now":>6}' + (f' {"before":>7}' if old else ''))
     for k in sorted(new.keys() | (old.keys() if old else set()), key=lambda k: (-new[k], k)):   # ties by name, so every .out is reproducible
         print(f'{" ".join(k):32} {new[k]:>6}' + (f' {old[k]:>7}' if old else ''))
-    print({k: sum(int(m[1]) for r in results if (m := re.search(r'(?<![\w-])' + k + r' (\d+)', r['line']))) for k in ('earlier-version-gaps', 'queued-preview-gaps')})
+    print({k: sum(int(m[1]) for r in results if (m := re.search(r'(?<![\w-])' + k + r' (\d+)', r['line']))) for k in ('earlier-version-gaps', 'scrollback-redraw', 'queued-preview-gaps')})
     print(totals(results), 'shown-nowhere rows:', dict(lossy_totals(results)))
     out = collections.Counter()
     for r in results:

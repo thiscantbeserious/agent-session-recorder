@@ -46,20 +46,32 @@ fn a_strip_row_with_no_owner_is_listed_though_a_block_holds_a_longer_text() {
 #[test]
 fn a_vanished_unknown_block_is_listed_when_only_another_block_holds_its_text() {
     // The unknown block "two" vanishes, the answer "two" above is another block and holds nothing
-    // of it.
+    // of it: the block's own gap holds it (PLAN 0b-2 group d), never the answer.
     let mut l = Ledger::new();
     l.align(&[user("a"), answer("two"), unknown("two")], 1000)
         .unwrap();
     l.align(&[user("a"), answer("two"), user("c")], 2000)
         .unwrap();
     l.close().unwrap();
+    let done = l.clone().finish_with(&|_| None, &|_| Vec::new());
     let rows = l.drop_log();
     let dropped: Vec<_> = rows.iter().filter(|d| d.text == "two").collect();
     assert!(
         !dropped.is_empty(),
         "no drop of the unknown block: {rows:?}"
     );
-    assert!(dropped.iter().all(|d| d.unshown), "{dropped:?}");
+    for d in &dropped {
+        assert!(!d.holds.is_empty(), "no holder named: {dropped:?}");
+        for (seq, _, _) in &d.holds {
+            let holder = seq.and_then(|s| done.entries.iter().find(|e| e.seq() == s));
+            assert!(
+                holder.is_some_and(
+                    |e| e.role() == agr::transcript::Role::Gap && e.text() == Some("two")
+                ),
+                "held by {holder:?}, not by its own gap: {dropped:?}"
+            );
+        }
+    }
 }
 
 fn running(rows: &str) -> agr::transcript::Block {
@@ -71,7 +83,8 @@ fn running(rows: &str) -> agr::transcript::Block {
 
 #[test]
 fn rows_of_a_running_tool_are_not_held_by_an_answer_that_says_the_same() {
-    // The answer holds the rows `one` word for word, it is another block and covers nothing.
+    // The answer holds the rows `one` word for word, it is another block and covers nothing: the
+    // rows are held by the gap of their own note, never by the answer.
     let mut l = Ledger::new();
     let said = answer("Read(x)\n⎿  one");
     for (at, rows) in [(1000, "one"), (2000, "two")] {
@@ -79,13 +92,24 @@ fn rows_of_a_running_tool_are_not_held_by_an_answer_that_says_the_same() {
             .unwrap();
     }
     l.close().unwrap();
-    let listed = l.lossy_texts();
-    assert!(
-        listed["replaced-animation"]
-            .iter()
-            .any(|u| u.text.ends_with("one")),
-        "{listed:?}"
-    );
+    let done = l.clone().finish_with(&|_| None, &|_| Vec::new());
+    let log = l.drop_log();
+    let dropped: Vec<_> = log
+        .iter()
+        .filter(|d| d.rule == "replaced-animation" && d.text.ends_with("one"))
+        .collect();
+    assert!(!dropped.is_empty(), "no drop of the rows `one`: {log:?}");
+    for d in &dropped {
+        assert!(!d.holds.is_empty(), "no holder named: {dropped:?}");
+        for (seq, _, _) in &d.holds {
+            let holder = seq.and_then(|s| done.entries.iter().find(|e| e.seq() == s));
+            assert!(
+                holder.is_some_and(|e| e.role() == agr::transcript::Role::Gap
+                    && e.text().is_some_and(|t| t.ends_with("one"))),
+                "held by {holder:?}, not by its own gap: {dropped:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -383,43 +407,58 @@ mod through_convert {
         assert!(held.iter().all(|h| *h == "none"), "{held:?}");
     }
 
+    /// The drops of the replaced rows that end with `ends`, each with the entry that holds it.
+    fn held_by(done: &Converted, ends: &str) -> Vec<(Option<u64>, bool)> {
+        done.report
+            .drop_log
+            .iter()
+            .filter(|d| d.rule == "replaced-animation" && d.text.ends_with(ends))
+            .flat_map(|d| d.holds.iter().map(|h| h.0))
+            .map(|seq| {
+                let entry = seq.and_then(|s| done.entries.iter().find(|e| e.seq() == s));
+                let own = entry.is_some_and(|e| {
+                    e.role() == agr::transcript::Role::Gap
+                        && e.text().is_some_and(|t| t.ends_with(ends))
+                });
+                (seq, own)
+            })
+            .collect()
+    }
+
     #[test]
-    fn t_u_t_by_one_running_tool_lists_each_run_of_t_on_its_own() {
-        // Blocker (u): the two runs of `tee` are two drops in the listing, one each, never one
-        // merged row that counts the text once.
+    fn t_u_t_by_one_running_tool_keeps_the_first_run_of_t_in_a_gap_and_lists_the_second() {
+        // Blocker (u): the two runs of `tee` are two drops, never one merged row that counts the
+        // text once. The first is held whole by the gap of its note, the second finds that gap's
+        // row taken and stays listed, held only partly by the finished call.
         let mut pages: Vec<_> = ["tee", "you", "tee", "vee"]
             .iter()
             .map(|r| page(running(r)))
             .collect();
         pages.push(page(tool("Read(x)", "Read 1 file")));
         let done = converted(&pages);
-        let tee = listed(&done, "replaced-animation", "tee");
-        assert_eq!(tee.len(), 2, "{:?}", done.report.unshown_texts);
-        assert!(tee.iter().all(|(times, _)| *times == 1), "{tee:?}");
+        let tee = held_by(&done, "tee");
+        assert_eq!(tee.len(), 2, "{tee:?}");
+        assert_eq!(tee.iter().filter(|(_, own)| *own).count(), 1, "{tee:?}");
+        let listed = listed(&done, "replaced-animation", "tee");
+        assert_eq!(listed.len(), 1, "{:?}", done.report.unshown_texts);
+        assert!(listed.iter().all(|(times, _)| *times == 1), "{listed:?}");
     }
 
     #[test]
-    fn a_holder_row_serves_one_drop_only_partly_needs_a_free_row() {
-        // Blocker (t): the finished call holds the first row `Read(x)` once. The first run takes
-        // it, every later run finds no free row of the holder and is held by none.
+    fn a_holder_row_serves_one_drop_only_the_others_keep_a_gap_of_their_own() {
+        // Blocker (t): the finished call holds the first row `Read(x)` once, no version holds all
+        // its rows there, so every version is a gap with its text and holds itself.
         let mut pages: Vec<_> = ["tee", "you", "vee"]
             .iter()
             .map(|r| page(running(r)))
             .collect();
         pages.push(page(tool("Read(x)", "Read 1 file")));
         let done = converted(&pages);
-        let held: Vec<&str> = ["tee", "you", "vee"]
-            .iter()
-            .flat_map(|t| listed(&done, "replaced-animation", t))
-            .map(|(_, h)| h)
-            .collect();
-        assert_eq!(
-            held.iter().filter(|h| **h == "partly").count(),
-            1,
-            "{:?}",
-            done.report.unshown_texts
-        );
-        assert_eq!(held.len(), 3, "{held:?}");
+        for t in ["tee", "you", "vee"] {
+            let held = held_by(&done, t);
+            assert_eq!(held.len(), 1, "{t}: {held:?}");
+            assert!(held.iter().all(|(_, own)| *own), "{t}: {held:?}");
+        }
     }
 }
 

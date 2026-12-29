@@ -298,12 +298,13 @@ impl Ledger {
         }
     }
 
+    /// The block leaves the window into the history (or was committed early and leaves now).
     fn commit(&mut self, live: Live) {
+        self.left(live.id);
         if live.committed {
             return;
         }
         self.counts.committed += 1;
-        self.exited.insert(live.id);
         let mut live = live;
         self.settle_prompt(&mut live);
         self.held.insert(live.key.norm.clone());
@@ -320,6 +321,7 @@ impl Ledger {
             frames: live.frames,
             versions: live.versions,
             id: Some(live.id),
+            redraws: Vec::new(),
             origin: None,
         });
         // The call is certain, but its end was never seen: a cut gap follows the turn (decision
@@ -331,6 +333,15 @@ impl Ledger {
     }
 
     /// The whole window left the screen, or the recording ended.
+    /// The block was taken out of the window by a named path, at this page unless the recording
+    /// ended (`left_ms`, decision 63).
+    pub(super) fn left(&mut self, id: u64) {
+        self.exited.insert(id);
+        if !self.ending {
+            self.left_ms.entry(id).or_insert(self.now_ms);
+        }
+    }
+
     pub(super) fn commit_all(&mut self) {
         for live in std::mem::take(&mut self.window) {
             self.commit(live);
@@ -345,6 +356,7 @@ impl Ledger {
             frames: u32::MAX,
             versions: 1,
             id: None,
+            redraws: Vec::new(),
             origin: None,
         });
     }

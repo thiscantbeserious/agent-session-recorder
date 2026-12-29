@@ -28,6 +28,8 @@ pub(super) struct Strip {
     /// strip row a later row took the place of, `strip-held` for a new row whose words the strip
     /// row already holds.
     pub dropped: Vec<(&'static str, Row)>,
+    /// Every frame of the strip was drawn under the new-messages pill: a scroll-back view.
+    pub pill_only: bool,
 }
 
 /// One row of the strip and where it came from.
@@ -58,6 +60,9 @@ pub(super) struct Scroll {
     time_ms: u64,
     /// The rows `lay` did not keep since the strip started, see `Strip::dropped`.
     dropped: Vec<(&'static str, Row)>,
+    /// The strip so far holds only pill frames, and whether the frame before was one.
+    pill_only: Option<bool>,
+    last_pill: bool,
 }
 
 impl Scroll {
@@ -69,6 +74,7 @@ impl Scroll {
         self.offset = 0;
         self.cells.clear();
         self.frames = 0;
+        self.pill_only = None;
     }
 
     /// An overlay frame, with its `Cover` per row. When it
@@ -80,7 +86,9 @@ impl Scroll {
         cover: &[Cover],
         time_ms: u64,
         restore: Restore,
+        pill: bool,
     ) -> Option<Strip> {
+        let last_pill = std::mem::replace(&mut self.last_pill, pill);
         let marked = |c: &[Cover]| c.iter().map(Option::is_some).collect::<Vec<bool>>();
         let found = shift(
             &self.prev,
@@ -106,6 +114,7 @@ impl Scroll {
             let base_offset = self.offset;
             let old = self.cells.clone();
             let flushed = self.take();
+            self.pill_only = Some(last_pill && pill);
             self.cells = old;
             self.offset = base_offset;
             self.time_ms = time_ms;
@@ -116,6 +125,7 @@ impl Scroll {
         }
         let Some(offset) = offset else {
             let flushed = self.take();
+            self.pill_only = Some(pill);
             self.cells.clear();
             self.prev = Vec::new();
             self.prev_cover = Vec::new();
@@ -130,6 +140,7 @@ impl Scroll {
             self.lay_base(true);
         }
         self.offset = offset;
+        self.pill_only = Some(self.pill_only.unwrap_or(true) && pill);
         self.lay(&rows, cover);
         None
     }
@@ -208,6 +219,7 @@ impl Scroll {
             known: cells.values().map(|c| c.known).collect(),
             time_ms: self.time_ms,
             dropped: std::mem::take(&mut self.dropped),
+            pill_only: self.pill_only.take().unwrap_or(false),
         })
     }
 

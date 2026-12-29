@@ -465,6 +465,61 @@ fn check_prints_how_many_items_a_row_was_drawn_too_early_for_after_the_check_lin
 }
 
 #[test]
+fn check_prints_how_many_holds_it_refused_after_the_recording_end_in_the_refused_line() {
+    // The cast reads as clamped, its upper end is the time the file was written (now): the answer
+    // is stamped years after that, the row that shows it may not hold it.
+    let dir = TempDir::new().unwrap();
+    let file = inline_cast().write(dir.path(), "in.cast");
+    let transcript = transcript_for(dir.path(), "Three files.");
+    let text = std::fs::read_to_string(&transcript).unwrap();
+    let lines: Vec<String> = text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+            if i == 3 {
+                v["timestamp"] = serde_json::json!("2099-01-01T00:00:00.000Z");
+            }
+            v.to_string()
+        })
+        .collect();
+    std::fs::write(&transcript, lines.join("\n") + "\n").unwrap();
+    let run = agr(
+        dir.path(),
+        &[
+            file.to_str().unwrap(),
+            "--check",
+            transcript.to_str().unwrap(),
+        ],
+    );
+    let err = run.stderr();
+    assert_eq!(
+        refused_line(&err),
+        "refused before-session 0 after-recording 1",
+        "{err}"
+    );
+    // The moved pairings line follows the refused line: the row lost its item and enters wrong,
+    // one changed fate, nothing moved.
+    let lines: Vec<&str> = err.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("refused "))
+        .unwrap();
+    assert_eq!(
+        lines.get(at + 1),
+        Some(&"moved pairings 0 changed fates 1 changed items 0 passes 2"),
+        "{err}"
+    );
+    let listed: Vec<&str> = err
+        .lines()
+        .filter(|l| {
+            l.starts_with("listed: refused-after-recording: answer three files [held by seq ")
+        })
+        .collect();
+    assert_eq!(listed.len(), 1, "{err}");
+}
+
+#[test]
 fn check_exits_1_on_a_wrong_turn() {
     let dir = TempDir::new().unwrap();
     let file = inline_cast().write(dir.path(), "in.cast");

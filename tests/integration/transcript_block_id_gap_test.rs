@@ -252,3 +252,74 @@ fn a_cut_gap_keeps_no_id() {
     assert!(!gaps.is_empty(), "{e:?}");
     assert!(gaps.iter().all(|g| g.block().is_none()), "{e:?}");
 }
+
+/// One page with `first` at the end, the next page with `then` in its place: the first block is
+/// replaced, its note has no owner. Returns the gap of the note.
+fn replaced_note(
+    first: agr::transcript::Block,
+    then: agr::transcript::Block,
+) -> (Vec<Entry>, String) {
+    let text = first.text.clone();
+    let mut l = Ledger::new();
+    l.align(&[user("go"), answer("ok"), first], 1000).unwrap();
+    l.align(&[user("go"), answer("ok"), then], 2000).unwrap();
+    (finished(l).entries, text)
+}
+
+#[test]
+fn the_note_of_a_replaced_answer_carries_its_block_id() {
+    let (e, text) = replaced_note(
+        answer("Plums ripen slowly under grey skies"),
+        answer("Kettles hum before the morning tram"),
+    );
+    assert!(gap_with(&e, &text).block().is_some(), "{e:?}");
+}
+
+#[test]
+fn the_note_of_a_replaced_finished_call_carries_its_block_id() {
+    let (e, text) = replaced_note(
+        done("Read 3 files about violet lanterns"),
+        answer("Kettles hum before the morning tram"),
+    );
+    assert!(gap_with(&e, &text).block().is_some(), "{e:?}");
+}
+
+#[test]
+fn the_note_of_a_replaced_prompt_carries_its_block_id() {
+    let (e, text) = replaced_note(
+        user("paint the copper fence green"),
+        answer("Kettles hum before the morning tram"),
+    );
+    assert!(gap_with(&e, &text).block().is_some(), "{e:?}");
+}
+
+#[test]
+fn the_note_of_a_replaced_unknown_block_keeps_no_id() {
+    let (e, text) = replaced_note(
+        unknown("Velvet marbles roll past the barn"),
+        answer("Kettles hum before the morning tram"),
+    );
+    assert!(gap_with(&e, &text).block().is_none(), "{e:?}");
+}
+
+#[test]
+fn a_finished_note_two_blocks_share_gets_no_id() {
+    let call = || done("Read 3 files about violet lanterns");
+    let mut l = Ledger::new();
+    l.align(&[user("go"), call()], 1000).unwrap();
+    l.align(&[user("go"), answer("one")], 2000).unwrap();
+    l.align(&[user("go"), answer("one"), user("again"), call()], 3000)
+        .unwrap();
+    l.align(
+        &[user("go"), answer("one"), user("again"), answer("two")],
+        4000,
+    )
+    .unwrap();
+    let e = finished(l).entries;
+    let gaps: Vec<_> = e
+        .iter()
+        .filter(|x| x.role() == Role::Gap && x.text().is_some_and(|t| t.contains("violet")))
+        .collect();
+    assert!(!gaps.is_empty(), "{e:?}");
+    assert!(gaps.iter().all(|g| g.block().is_none()), "{e:?}");
+}

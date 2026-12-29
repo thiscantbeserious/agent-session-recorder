@@ -12,9 +12,9 @@ mod retire;
 mod scrolled;
 mod window;
 
-use super::{Block, BlockKind, Entry, PlainGap, Repeat, ToolState, TurnRole};
+use super::{same_row, Block, BlockKind, Entry, PlainGap, Repeat, RowAt, ToolState, TurnRole};
 pub(crate) use matching::screen_row_identity;
-use matching::{collapse, equal, Cand, Key};
+use matching::{collapse, equal, without_counter, Cand, Key};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone)]
@@ -50,6 +50,9 @@ struct Item {
     /// The window block it was (`Live.id`), also for the gap a retired settled block became,
     /// `None` for any other gap.
     id: Option<u64>,
+    /// The scroll-back redraws this item holds, one per copy: collapsed text and strip time
+    /// (decision 63).
+    redraws: Vec<(String, u64)>,
     /// The window block that made a gap that is no turn of it (the extra views of a prompt). Read
     /// only where the entries get their block, never by `holder_of`: the turn of the same
     /// `Live.id` stays the holder by identity, not by push order.
@@ -68,8 +71,13 @@ struct Listed {
     owner: Option<u64>,
     /// How often these rows were drawn, vanished in between.
     drawings: u32,
-    /// Which note it is, the drops of these rows name it (`DropEvent::note`).
+    /// An earlier label over the same rows (stage 8.14), no drawing of the call.
+    label: bool,
+    /// Which note it is, given once and never rewritten: the drops of these rows name it
+    /// (`DropEvent::note`) and it is the identity of a holder.
     note: u64,
+    /// The place of its note in the order the notes were made (times of one block tie).
+    order: usize,
     /// The window block of a running tool that was replaced with no owner named, only the id of
     /// the entry the note settles as. `owner` (placement, note key) is not changed by it. A note
     /// that more than one block hit (equal text, no owner) names no block: a wrong block is worse
@@ -235,9 +243,9 @@ pub struct Counts {
 /// The result of a classifying finish. Every window block that a page replaced is chrome by a
 /// named rule (`chrome:<rule>`), `superseded` or `collapsed-detail` by a kept block that holds its
 /// text, or `uncategorised`: that one comes out as an unclassified gap with its text.
-/// A kept block: its collapsed text, whether it is collapsed, its first row and the time it was
-/// first seen.
-type Kept = (String, bool, String, u64, bool);
+/// A kept block: its collapsed text, whether it is collapsed, its first row, the time it was
+/// first seen, whether it is a tool, the window block id it came from and its collapsed rows.
+type Kept = (String, bool, String, u64, bool, Option<u64>, Vec<String>);
 
 /// Names the chrome rule a text of a replaced block belongs to.
 pub type ChromeRule<'a> = &'a dyn Fn(&str) -> Option<&'static str>;
@@ -262,9 +270,24 @@ pub struct Finished {
     /// Per `fated` row the seq of the first entry of the kept item that holds it (superseded and
     /// collapsed-detail rows), `None` otherwise (report only).
     pub fate_holders: Vec<Option<u64>>,
+    /// Per `fated` row, the sibling gap that holds it: its note and the seq of its output entry.
+    pub fate_siblings: Vec<Option<(u64, u64)>>,
     /// Rows with text that were not kept, per named rule, every time they were dropped, with the
     /// covered cut blocks (`cut-entry-cover`).
     pub lossy_rows: BTreeMap<&'static str, u64>,
+    /// Every copy the scroll-back rule dropped, in item order (`ScrollbackDrop`).
+    pub scrollback_redraw: Vec<ScrollbackDrop>,
+}
+
+/// One copy of a block the user scrolled back to under the pill that left the output as a redraw
+/// of earlier output (`scrollback-redraw`, decision 63): its collapsed text, when the strip showed
+/// it, the first entry at or after that time, and the entry that holds all its rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrollbackDrop {
+    pub text: String,
+    pub time_ms: u64,
+    pub seq: u64,
+    pub holder_seq: u64,
 }
 
 /// One distinct dropped text with every drop of it, shown or not (report only, gate listing).
@@ -366,6 +389,8 @@ pub struct Ledger {
     scrolled: Vec<String>,
     /// Blocks that left the window by a named path: committed, retired as a gap or replaced.
     exited: HashSet<u64>,
+    /// When each block left the window before the recording ended, by `Live.id` (decision 63).
+    left_ms: HashMap<u64, u64>,
     /// The text of every block when it entered the window, to name one that left silently.
     seen: HashMap<u64, String>,
     /// Blocks that left the window by no named path: their text, a loss that nobody sees.
@@ -427,6 +452,7 @@ impl Ledger {
             next_id: 0,
             scrolled: Vec::new(),
             exited: HashSet::new(),
+            left_ms: HashMap::new(),
             seen: HashMap::new(),
             silent: Vec::new(),
         }
@@ -688,6 +714,7 @@ impl Ledger {
                         frames: u32::MAX,
                         versions: 1,
                         id: None,
+                        redraws: Vec::new(),
                         origin: None,
                     },
                 ));
@@ -756,6 +783,7 @@ impl Ledger {
             frames: u32::MAX,
             versions: 1,
             id: None,
+            redraws: Vec::new(),
             origin: None,
         });
         self.fresh.push((cand.block.clone(), time_ms));
@@ -788,7 +816,10 @@ impl Ledger {
         owners.sort_unstable();
         owners.dedup();
         for id in owners {
-            let of: Vec<&Listed> = listed.iter().filter(|l| l.owner == Some(id)).collect();
+            let of: Vec<&Listed> = listed
+                .iter()
+                .filter(|l| l.owner == Some(id) && !l.label)
+                .collect();
             let finished = index_of.get(&id).and_then(|&i| match &self.items[i].body {
                 Body::Block { block, .. } => count(&head(&block.text)),
                 _ => None,
@@ -832,6 +863,7 @@ impl Ledger {
         let mut fated: Vec<(String, u64, String)> = Vec::new();
         // Per fated row the `kept` index of its holder, resolved to an entry seq at the end.
         let mut fate_kept: Vec<Option<usize>> = Vec::new();
+        let mut fate_siblings: Vec<Option<u64>> = Vec::new();
         let kept: Vec<Kept> = self
             .items
             .iter()
@@ -842,6 +874,8 @@ impl Ledger {
                     first_row(&block.text),
                     i.time_ms,
                     matches!(block.kind, BlockKind::Tool(_)),
+                    i.id,
+                    block_rows(&block.text),
                 )),
                 _ => None,
             })
@@ -886,6 +920,13 @@ impl Ledger {
                 (l, at)
             })
             .collect();
+        // The other versions of each window block, a label noted alone is held by the head row of
+        // one that ends as a gap (decision 61).
+        let siblings: Vec<(Option<u64>, String, u64, usize, u64)> = listed
+            .iter()
+            .filter(|(l, _)| !l.label)
+            .map(|(l, _)| (l.owner, l.text.clone(), l.time_ms, l.order, l.note))
+            .collect();
         let mut listed = listed.into_iter().peekable();
         let mut holders: HashMap<(u64, String), HashSet<usize>> = HashMap::new();
         // The unclassified gap each note was settled as, by note.
@@ -899,7 +940,9 @@ impl Ledger {
                     text,
                     running,
                     owner: owner_id,
-                    note,
+                    label,
+                    order: note_order,
+                    note: note_id,
                     block,
                     ..
                 },
@@ -914,19 +957,50 @@ impl Ledger {
                 let copy = owner_id.map(|id| (id, collapse(&text)));
                 let none = HashSet::new();
                 let taken = copy.as_ref().and_then(|c| holders.get(c)).unwrap_or(&none);
-                let (fate, holder) = fate_of(&text, time, (chrome, key), &kept, taken, running);
+                let note = Note {
+                    text: &text,
+                    time,
+                    label,
+                    owner: owner_id,
+                };
+                let gapped = |f: &str| f == "uncategorised" || f == "running-label";
+                let (mut fate, mut holder) = fate_of(&note, (chrome, key), &kept, taken);
+                let mut sibling_note = None;
+                if label && gapped(&fate) && owner_id.is_some() {
+                    let head = first_row(&text);
+                    let by_sibling = siblings.iter().find(|(o, t, tm, at, _)| {
+                        let sibling = Note {
+                            text: t,
+                            time: *tm,
+                            label: false,
+                            owner: *o,
+                        };
+                        // A version noted before the label was a screen before it, the label
+                        // is not its head row and would drop without a gap.
+                        *o == owner_id
+                            && *at > note_order
+                            && t.contains('\n')
+                            && first_row(t) == head
+                            && gapped(&fate_of(&sibling, (chrome, key), &kept, &HashSet::new()).0)
+                    });
+                    if let Some((.., sibling)) = by_sibling {
+                        (fate, holder) = ("superseded".to_string(), None);
+                        sibling_note = Some(*sibling);
+                    }
+                }
                 if let (Some(c), Some(i)) = (copy, holder) {
                     holders.entry(c).or_default().insert(i);
                 }
                 *dropped.entry(fate.clone()).or_default() += 1;
                 fated.push((fate.clone(), time, text.clone()));
                 fate_kept.push(holder);
-                note_fate.insert(note, fate.clone());
-                if fate == "uncategorised" {
+                fate_siblings.push(sibling_note);
+                note_fate.insert(note_id, fate.clone());
+                if fate == "uncategorised" || fate == "running-label" {
                     let seq = out.len() as u64;
                     let mut gap = Entry::unclassified(seq, time, &text);
                     gap.set_block(owner_id.or(block));
-                    note_gap.insert(note, seq);
+                    note_gap.insert(note_id, seq);
                     out.push(if running { gap.running_version() } else { gap });
                 }
             }
@@ -1027,6 +1101,22 @@ impl Ledger {
             };
             self.drop_at("cut-entry-cover", &block, id, None, at);
         }
+        // Each redraw names the first entry of its holder and the first entry at or after it.
+        let scrollback_redraw = self
+            .items
+            .iter()
+            .enumerate()
+            .flat_map(|(index, item)| item.redraws.iter().map(move |r| (index, r)))
+            .map(|(index, (text, time_ms))| ScrollbackDrop {
+                text: text.clone(),
+                time_ms: *time_ms,
+                seq: out
+                    .iter()
+                    .position(|e| e.time_ms() >= *time_ms)
+                    .unwrap_or(out.len()) as u64,
+                holder_seq: bounds[index].1 as u64,
+            })
+            .collect();
         let lossy_rows = self.lossy_rows_now();
         let (unshown, drop_log) = verdicts(&self.lossy, &out, entries_of, &note_fate);
         Finished {
@@ -1037,7 +1127,12 @@ impl Ledger {
             drop_log,
             fated,
             fate_holders,
+            fate_siblings: fate_siblings
+                .into_iter()
+                .map(|n| n.and_then(|n| note_gap.get(&n).map(|seq| (n, *seq))))
+                .collect(),
             lossy_rows,
+            scrollback_redraw,
         }
     }
 
@@ -1216,6 +1311,7 @@ impl Ledger {
                     frames: u32::MAX,
                     versions: 1,
                     id: None,
+                    redraws: Vec::new(),
                     origin: None,
                 },
             );
@@ -1289,6 +1385,7 @@ impl Ledger {
                     frames: u32::MAX,
                     versions: 1,
                     id: None,
+                    redraws: Vec::new(),
                     origin: None,
                 });
             }
@@ -1302,18 +1399,16 @@ impl Ledger {
 /// The fate of a replaced block and the kept block that holds it. `taken` are kept blocks that
 /// already hold an equal copy of it (the label counts more calls), they hold no second one.
 fn fate_of(
-    text: &str,
-    time: u64,
+    note: &Note,
     (chrome, key): (ChromeRule, CallKey),
     kept: &[Kept],
     taken: &HashSet<usize>,
-    running: bool,
 ) -> (String, Option<usize>) {
+    let (text, time) = (note.text, note.time);
     if let Some(rule) = chrome(text) {
         return (format!("chrome:{rule}"), None);
     }
     let rows = collapse(text);
-    // A running call replaced by its finished form starts with the same call row.
     let head = first_row(text);
     let keys = key(text);
     // The rows under the head of a progress row (`⎿ $ command`) are text of that call. A kept
@@ -1323,35 +1418,170 @@ fn fate_of(
     let detail: Vec<String> = text
         .lines()
         .skip(1)
+        .filter(|r| !is_status_row(r))
         // The rows begin with a result corner and a prompt sign, whatever the agent draws: only the
         // text from its first letter or digit on is compared.
         .map(|r| collapse(r.trim_start_matches(|c: char| !c.is_alphanumeric())))
         .filter(|r| !r.is_empty())
         .collect();
-    let holds_call = |held: &str| {
-        keys.iter().any(|k| contains_whole(held, k))
-            && detail
-                .iter()
-                .all(|r| contains_whole(held, r.trim_end_matches('…').trim_end()))
+    // The command rows of the note (`⎿  $ command`) and the rest of its rows under the head.
+    let command_of = |row: &str| {
+        row.trim_start()
+            .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '$')
+            .strip_prefix("$ ")
+            .map(collapse)
     };
-    let free = || kept.iter().enumerate().filter(|(i, _)| !taken.contains(i));
-    let found = free()
-        .find(|(_, (held, _, _, _, _))| held.starts_with(&rows))
-        // The finished form comes after the progress row.
-        .or_else(|| {
-            free().find(|(_, (held, _, _, at, tool))| *tool && *at >= time && holds_call(held))
-        })
-        .or_else(|| {
-            free().find(|(_, (_, _, row, _, _))| {
-                // Only a running call row is replaced by its finished form under the same head.
-                running && head.ends_with(')') && *row == head
+    let commands: Vec<String> = text.lines().filter_map(command_of).collect();
+    // Row index of each command in the note, counted like `block_rows`, for the same-row proof.
+    let command_rows: Vec<(usize, String)> = block_rows(text)
+        .iter()
+        .enumerate()
+        .filter_map(|(n, r)| command_of(r).map(|c| (n, c)))
+        .collect();
+    let others: Vec<&String> = detail.iter().filter(|r| !commands.contains(r)).collect();
+    let holds_call = |held: &str, krows: &[String]| {
+        if commands.is_empty() {
+            return keys.iter().any(|k| contains_whole(held, k))
+                && detail.iter().all(|r| {
+                    let r = r.trim_end_matches('…').trim_end();
+                    krows.iter().any(|k| {
+                        collapse(k.trim_start_matches(|c: char| !c.is_alphanumeric())) == r
+                    })
+                });
+        }
+        // The command of the note is the command of the kept block, equal after squeezing (a
+        // command cut with `…` is the start of it), and every other row is a whole row of it.
+        let kept_commands: Vec<(usize, String)> = krows
+            .iter()
+            .enumerate()
+            .filter_map(|(n, r)| {
+                command_of(r)
+                    .or_else(|| {
+                        let inner = r.strip_suffix(')')?.split_once('(')?.1;
+                        (n == 0).then(|| collapse(inner))
+                    })
+                    .map(|c| (n, c))
             })
-        });
+            .collect();
+        // A cut command is held only by the row at its own place in the block of its id (labels
+        // H2): the same block and row, the text only checks it is a truncation. Text alone never
+        // proves a cut row (decision 48).
+        let owner = note.owner.unwrap_or_default();
+        command_rows.iter().all(|(at, c)| {
+            kept_commands.iter().any(|(n, k)| {
+                k == c
+                    || (c.ends_with('…')
+                        && same_row(
+                            RowAt {
+                                block: owner,
+                                row: *at,
+                                text: c,
+                            },
+                            RowAt {
+                                block: owner,
+                                row: *n,
+                                text: k,
+                            },
+                        ))
+            })
+        }) && others.iter().all(|r| {
+            krows
+                .iter()
+                .any(|k| collapse(k.trim_start_matches(|c: char| !c.is_alphanumeric())) == **r)
+        })
+    };
+    // A note of a window block is held only by that block, never by another block with its words
+    // in front or the same call head (decision 48). A note with no id has no identity and is held
+    // by nothing, so it stays a gap.
+    let own = |id: &Option<u64>| note.owner.is_some() && *id == note.owner;
+    let free = || {
+        kept.iter()
+            .enumerate()
+            .filter(|(i, (_, _, _, _, _, id, _))| !taken.contains(i) && own(id))
+    };
+    // A label noted alone is held by the finished head of its own window block (decision 61, 48):
+    // another block that finishes with an equal call is no state change of this one.
+    let own_holder = || {
+        free().find(|(_, (held, _, _, at, tool, _, krows))| {
+            note.label
+                && !held.starts_with(&rows)
+                && *tool
+                && *at >= time
+                && holds_call(held, krows)
+        })
+    };
+    let holds_finished = || {
+        free()
+            .filter(|_| !note.label)
+            .find(|(_, (held, _, _, at, tool, _, krows))| {
+                !held.starts_with(&rows) && *tool && *at >= time && holds_call(held, krows)
+            })
+            .filter(|_| !free().any(|(_, (held, _, _, _, _, _, _))| held.starts_with(&rows)))
+    };
+    if let Some((i, (_, collapsed, row, _, _, holder_id, _))) = own_holder().or_else(holds_finished)
+    {
+        // The finished form holds the call, not always the label over it: a label that names
+        // the call (its own key, `Running 1 shell command…`) is held, a description is not and
+        // stays an earlier-version gap (stage 8.14, decision 52).
+        // A block cut to a row under its label (`⎿ $ …`, starting with a marker) has no label,
+        // that row is the call's own text.
+        // A timer bracket after the head, `(4s)`, is no part of the label (head-flip rule 9dd5bd43).
+        let label = retire::without_timer(&head);
+        let label = without_counter(&label);
+        let label = match label.starts_with(|c: char| c.is_alphanumeric()) {
+            true => label.trim_end_matches('…').trim_end(),
+            false => "",
+        };
+        // Held only when it is the call itself (the holder's head row or the command), never by
+        // equal words in the output (decision 48).
+        // A label noted alone is also held by the finished head of its own window block, `Calling x`
+        // by `Called x` (decision 61, a relabel of one block, never by name alone, decision 48).
+        let finished = note.label && *holder_id == note.owner && keys.iter().any(|k| k == row);
+        let named = *row == label || keys.iter().any(|k| k == label) || finished;
+        let fate = if !(named || label.is_empty()) {
+            "running-label"
+        } else if *collapsed {
+            "collapsed-detail"
+        } else {
+            "superseded"
+        };
+        return (fate.to_string(), Some(i));
+    }
+    // Held whole: every row of the note is a whole row of the kept block, in order, from its top.
+    // A head row `Name(args)` alone, with nothing under it, is held by an equal first row.
+    let note_rows: Vec<String> = text
+        .lines()
+        .filter(|r| !is_status_row(r))
+        .map(collapse)
+        .filter(|r| !r.is_empty())
+        .collect();
+    let found = free().find(|(_, (_, _, _, _, _, _, rows))| {
+        !note_rows.is_empty()
+            && rows.len() >= note_rows.len()
+            && rows.iter().zip(&note_rows).all(|(a, b)| a == b)
+    });
     match found {
-        Some((i, (_, true, _, _, _))) => ("collapsed-detail".to_string(), Some(i)),
-        Some((i, (_, false, _, _, _))) => ("superseded".to_string(), Some(i)),
+        Some((i, (_, true, _, _, _, _, _))) => ("collapsed-detail".to_string(), Some(i)),
+        Some((i, (_, false, _, _, _, _, _))) => ("superseded".to_string(), Some(i)),
         None => ("uncategorised".to_string(), None),
     }
+}
+
+/// The progress states Claude Code draws under a call head while it runs (`Agent(x)` over
+/// `Initializing…`, `Fetch(x)` over `Fetching…`), measured on the recordings. Exact rows, a named
+/// list, no prefix: the finished block replaces them, they are status chrome of the call.
+const STATUS_ROWS: [&str; 2] = ["Initializing…", "Fetching…"];
+
+fn is_status_row(row: &str) -> bool {
+    STATUS_ROWS.contains(&collapse(row.trim_start_matches(|c: char| !c.is_alphanumeric())).as_str())
+}
+
+/// The collapsed rows of a text, empty rows left out.
+fn block_rows(text: &str) -> Vec<String> {
+    text.lines()
+        .map(collapse)
+        .filter(|r| !r.is_empty())
+        .collect()
 }
 
 /// `needle` stands in `text` as a whole: not inside a longer word.
@@ -1365,6 +1595,16 @@ fn contains_whole(text: &str, needle: &str) -> bool {
         let after = text[at + needle.len()..].chars().next();
         !before.is_some_and(word) && !after.is_some_and(word)
     })
+}
+
+/// A noted replaced block as `fate_of` reads it.
+struct Note<'a> {
+    text: &'a str,
+    time: u64,
+    /// The earlier label of a running call, noted alone (stage 8.14).
+    label: bool,
+    /// The window block the note is an earlier version of.
+    owner: Option<u64>,
 }
 
 fn first_row(text: &str) -> String {

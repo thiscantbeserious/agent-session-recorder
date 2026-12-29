@@ -87,7 +87,7 @@ impl Replay<'_> {
                 let (drawn, cover) = self.drawn(self.agent.end_rows(&rows));
                 let agent = self.agent;
                 let restore = |now: &mut [Row], before: &[Row]| agent.restore_blinked(now, before);
-                if let Some(strip) = self.scroll.add(&drawn, &cover, self.now_ms, &restore) {
+                if let Some(strip) = self.scroll.add(&drawn, &cover, self.now_ms, &restore, true) {
                     self.give_strip(strip)?;
                 }
                 self.ledger.finish_running_from(&parsed.blocks);
@@ -148,7 +148,10 @@ impl Replay<'_> {
         }
         let agent = self.agent;
         let restore = |now: &mut [Row], before: &[Row]| agent.restore_blinked(now, before);
-        match self.scroll.add(&drawn, &cover, self.now_ms, &restore) {
+        match self
+            .scroll
+            .add(&drawn, &cover, self.now_ms, &restore, false)
+        {
             Some(strip) => self.give_strip(strip),
             None => Ok(()),
         }
@@ -188,7 +191,12 @@ impl Replay<'_> {
         for (k, s) in known.iter_mut().zip(&seen) {
             *k &= *s;
         }
-        self.ledger.scrolled(&parsed.blocks, &known, strip.time_ms);
+        if strip.pill_only {
+            self.ledger
+                .scrolled_back(&parsed.blocks, &known, strip.time_ms);
+        } else {
+            self.ledger.scrolled(&parsed.blocks, &known, strip.time_ms);
+        }
         for (rule, row) in &strip.dropped {
             self.ledger.drop_strip_row(rule, &row.text);
         }

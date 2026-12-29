@@ -139,7 +139,7 @@ fn report_line_format() {
     let r = check(&entries, &lines);
     assert_eq!(
         r.line(),
-        "check: prompts 1/1 answers 1/1 tools 1/1 wrong 0 duplicates 0 stale-running 0 gaps collapsed=1 cut=0 unseen=0 unclassified=0 redrawn=0 redrawn-turns 0 wrong-flags 0 missing-flags 0 missing 0 after-recording-unproven 0 stale-running-unproven 0 held-after-file-end 0 end-contradiction 0 erased-unsettled 0 overwritten-vanished 0 unverified 0 earlier-version-gaps 0 queued-preview-gaps 0 queued-preview-found 0 pre-start-unproven 0 answers-from-thinking 0 gap-copies-no-turn 0 continued-repeat 0"
+        "check: prompts 1/1 answers 1/1 tools 1/1 wrong 0 duplicates 0 stale-running 0 gaps collapsed=1 cut=0 unseen=0 unclassified=0 redrawn=0 redrawn-turns 0 wrong-flags 0 missing-flags 0 missing 0 after-recording-unproven 0 stale-running-unproven 0 held-after-file-end 0 end-contradiction 0 erased-unsettled 0 overwritten-vanished 0 unverified 0 earlier-version-gaps 0 scrollback-redraw 0 queued-preview-gaps 0 queued-preview-found 0 pre-start-unproven 0 answers-from-thinking 0 gap-copies-no-turn 0 continued-repeat 0"
     );
 }
 
@@ -2423,8 +2423,11 @@ fn a_gap_that_is_an_earlier_version_of_a_later_turn_is_no_duplicate() {
     let r = check(
         &[
             user("go"),
-            gap_text("The deploy finished and all"),
-            answer("The deploy finished and all checks are green now."),
+            with_block(gap_text("The deploy finished and all"), Some(7)),
+            with_block(
+                answer("The deploy finished and all checks are green now."),
+                Some(7),
+            ),
         ],
         &lines,
     );
@@ -2451,7 +2454,7 @@ fn gap_with_different_text_is_duplicate() {
 }
 
 #[test]
-fn a_user_prefix_gap_right_before_its_prompt_is_an_earlier_version_and_no_duplicate() {
+fn a_user_prefix_gap_right_before_its_prompt_is_no_earlier_version_and_no_duplicate() {
     let lines = [typed("please fix the failing test in the parser", 1)];
     let r = check(
         &[
@@ -2460,9 +2463,11 @@ fn a_user_prefix_gap_right_before_its_prompt_is_an_earlier_version_and_no_duplic
         ],
         &lines,
     );
-    // Decision 52 extended to prompts: at that position the start of the prompt is its old text.
-    assert_eq!((r.earlier_version_gaps, r.queued_preview_gaps), (1, 0));
-    assert_eq!(r.duplicates, 0);
+    // Position and a prefix prove nothing for a prompt either (decisions 48 and 52): the gap
+    // holds nothing and stays an unclassified gap of the check line.
+    assert_eq!((r.earlier_version_gaps, r.queued_preview_gaps), (0, 0));
+    assert_eq!(r.duplicates, 0, "{:?}", r.problems);
+    assert_eq!(r.gaps.get("unclassified"), Some(&1), "{}", r.line());
 }
 
 #[test]
@@ -3015,8 +3020,8 @@ fn a_usage_limit_notice_is_checkable_because_casts_draw_it() {
 }
 
 #[test]
-fn a_user_gap_that_is_the_start_of_the_next_prompt_is_an_earlier_version() {
-    // Decision 52 extended: a prompt that grew leaves its old text as a gap right before it.
+fn a_user_gap_that_is_the_start_of_the_next_prompt_is_no_earlier_version() {
+    // A prompt that grew leaves its old text as a gap right before it, nothing proves it.
     let lines = [typed("please fix the failing test in the parser", 1)];
     let r = check(
         &[
@@ -3025,9 +3030,12 @@ fn a_user_gap_that_is_the_start_of_the_next_prompt_is_an_earlier_version() {
         ],
         &lines,
     );
-    assert_eq!(r.earlier_version_gaps, 1, "{:?}", r.problems);
-    assert_eq!(r.duplicates, 0);
-    // Not at that position: another turn stands between, so the text alone proves nothing.
+    // Position and a text prefix are no proof (decisions 48 and 52): the old text is no earlier
+    // version, it holds nothing and stays an unclassified gap of the check line.
+    assert_eq!(r.earlier_version_gaps, 0, "{:?}", r.problems);
+    assert_eq!(r.duplicates, 0, "{:?}", r.problems);
+    assert_eq!(r.gaps.get("unclassified"), Some(&1), "{}", r.line());
+    // Another turn stands between, so the text alone proves nothing.
     let lines = [
         typed("please fix the failing test in the parser", 1),
         typed("and then run everything", 2),
@@ -3386,8 +3394,8 @@ fn a_running_row_gap_of_the_call_a_later_group_row_pairs_is_an_earlier_version()
     let r = check(
         &[
             user("go"),
-            gap_text(running).running_version(),
-            tool("Ran 1 shell command"),
+            with_block(gap_text(running).running_version(), Some(7)),
+            with_block(tool("Ran 1 shell command"), Some(7)),
         ],
         &lines,
     );
@@ -3397,8 +3405,11 @@ fn a_running_row_gap_of_the_call_a_later_group_row_pairs_is_an_earlier_version()
     let group = check(
         &[
             user("go"),
-            gap_text("Running 1 shell command…\n⎿  $ make first").running_version(),
-            tool("Ran 1 shell command"),
+            with_block(
+                gap_text("Running 1 shell command…\n⎿  $ make first").running_version(),
+                Some(7),
+            ),
+            with_block(tool("Ran 1 shell command"), Some(7)),
         ],
         &lines,
     );
@@ -3940,8 +3951,11 @@ fn a_prefix_copy_in_a_gap_before_its_turn_stays_an_earlier_version() {
     let r = check(
         &[
             user("go"),
-            gap_text("Packing the two fixes now and then shipping"),
-            answer(LONG_ANSWER),
+            with_block(
+                gap_text("Packing the two fixes now and then shipping"),
+                Some(7),
+            ),
+            with_block(answer(LONG_ANSWER), Some(7)),
         ],
         &lines,
     );
@@ -4259,9 +4273,9 @@ fn a_gap_that_is_an_earlier_version_counts_apart_from_an_equal_gap_before_the_sa
     let r = check(
         &[
             user("go"),
-            gap_text("All checks"),
-            gap_text("All checks pass now."),
-            answer("All checks pass now."),
+            with_block(gap_text("All checks"), Some(7)),
+            with_block(gap_text("All checks pass now."), Some(7)),
+            with_block(answer("All checks pass now."), Some(7)),
         ],
         &lines,
     );
@@ -4408,4 +4422,272 @@ fn one_gap_that_holds_two_items_of_a_turn_counts_once_at_that_turn() {
         &lines,
     );
     assert_eq!(r.duplicates, 1, "{:?}", r.problems);
+}
+
+// Step 52 (decisions 48, 52, D1): an earlier version of a turn is proven by the window block id
+// alone. Same block and a changed text is an earlier version, anything else is a duplicate.
+
+fn with_block(mut e: Entry, block: Option<u64>) -> Entry {
+    e.set_block(block);
+    e
+}
+
+const RUN_LABEL: &str = "Building the first target · 5s\n⎿  $ make first";
+
+fn run_lines() -> [String; 3] {
+    [
+        typed("go", 1),
+        bash("b1", "make first", 2),
+        tool_result("b1", 3),
+    ]
+}
+
+#[test]
+fn a_running_gap_of_the_same_block_as_its_turn_is_an_earlier_version() {
+    // Guard, passes on parent: the id proves it.
+    let r = check(
+        &[
+            user("go"),
+            with_block(gap_text(RUN_LABEL).running_version(), Some(7)),
+            with_block(tool("Ran 1 shell command"), Some(7)),
+        ],
+        &run_lines(),
+    );
+    assert_eq!(
+        (r.earlier_version_gaps, r.duplicates),
+        (1, 0),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[test]
+fn a_running_gap_of_another_block_is_a_duplicate_not_an_earlier_version() {
+    // RED: the mark alone credited it.
+    let r = check(
+        &[
+            user("go"),
+            with_block(gap_text(RUN_LABEL).running_version(), Some(6)),
+            with_block(tool("Ran 1 shell command"), Some(7)),
+        ],
+        &run_lines(),
+    );
+    assert_eq!(
+        (r.earlier_version_gaps, r.duplicates),
+        (0, 1),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[test]
+fn a_running_gap_without_a_block_id_is_a_duplicate() {
+    // RED: no id on the gap, a note shared by two blocks has none either.
+    let r = check(
+        &[
+            user("go"),
+            gap_text(RUN_LABEL).running_version(),
+            with_block(tool("Ran 1 shell command"), Some(7)),
+        ],
+        &run_lines(),
+    );
+    assert_eq!(
+        (r.earlier_version_gaps, r.duplicates),
+        (0, 1),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[test]
+fn a_running_gap_with_an_id_on_neither_side_is_a_duplicate() {
+    // RED: no id at all is no proof.
+    let r = check(
+        &[
+            user("go"),
+            gap_text(RUN_LABEL).running_version(),
+            tool("Ran 1 shell command"),
+        ],
+        &run_lines(),
+    );
+    assert_eq!(
+        (r.earlier_version_gaps, r.duplicates),
+        (0, 1),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[test]
+fn a_settled_version_of_the_same_block_with_changed_text_is_an_earlier_version() {
+    // RED: the gap of the call is no running version (no mark) and no prefix, the id and the
+    // changed text are the proof.
+    let r = check(
+        &[
+            user("go"),
+            with_block(gap_text(RUN_LABEL), Some(7)),
+            with_block(tool("Ran 1 shell command"), Some(7)),
+        ],
+        &run_lines(),
+    );
+    assert_eq!(
+        (r.earlier_version_gaps, r.duplicates),
+        (1, 0),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[test]
+fn equal_text_of_another_block_is_a_duplicate() {
+    // Guard, passes on parent: equal text never proves.
+    let lines = [typed("go", 1), assistant_text("All checks pass now.", 2)];
+    let r = check(
+        &[
+            user("go"),
+            with_block(gap_text("All checks pass now."), Some(3)),
+            with_block(answer("All checks pass now."), Some(4)),
+        ],
+        &lines,
+    );
+    assert_eq!(
+        (r.earlier_version_gaps, r.duplicates),
+        (0, 1),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[test]
+fn two_equal_gaps_of_the_same_block_are_one_earlier_version_and_one_duplicate() {
+    // RED (the 52 amendment): one older state counts once, each further equal gap is a copy.
+    let lines = [
+        typed("go", 1),
+        assistant_text("All checks pass now, ship it.", 2),
+    ];
+    let r = check(
+        &[
+            user("go"),
+            with_block(gap_text("All checks pass"), Some(5)),
+            with_block(gap_text("All checks pass"), Some(5)),
+            with_block(answer("All checks pass now, ship it."), Some(5)),
+        ],
+        &lines,
+    );
+    assert_eq!(
+        (r.earlier_version_gaps, r.duplicates),
+        (1, 1),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[test]
+fn a_user_prefix_gap_before_its_prompt_is_no_earlier_version() {
+    // RED: position and a text prefix are no proof for a prompt either (arm 3 is gone). The gap
+    // draws only a share of the prompt, so it holds nothing and stays an unclassified gap of the
+    // check line, never an earlier version.
+    let lines = [typed("please run the whole suite once more", 1)];
+    let r = check(
+        &[
+            gap_text("please run the whole"),
+            user("please run the whole suite once more"),
+        ],
+        &lines,
+    );
+    assert_eq!(
+        (r.earlier_version_gaps, r.duplicates),
+        (0, 0),
+        "{:?}",
+        r.problems
+    );
+    assert_eq!(r.gaps.get("unclassified"), Some(&1), "{}", r.line());
+}
+
+#[test]
+fn a_same_block_gap_with_the_text_of_its_turn_is_a_duplicate_until_the_redraw_step() {
+    // Guard, passes on parent (ruling B): equal text of the same block is no earlier version.
+    // A running mark on an answer turn credits nothing on the parent, so no RED shape exists here.
+    let lines = [typed("go", 1), assistant_text("All checks pass now.", 2)];
+    let r = check(
+        &[
+            user("go"),
+            with_block(gap_text("All checks pass now."), Some(4)),
+            with_block(answer("All checks pass now."), Some(4)),
+        ],
+        &lines,
+    );
+    assert_eq!(
+        (r.earlier_version_gaps, r.duplicates),
+        (0, 1),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[test]
+fn a_turn_with_one_proven_and_one_unproven_gap_counts_one_of_each() {
+    // RED: the unproven gap was credited by its prefix.
+    let lines = [
+        typed("go", 1),
+        assistant_text("All checks pass now, ship it.", 2),
+    ];
+    let r = check(
+        &[
+            user("go"),
+            with_block(gap_text("All checks pass"), Some(5)),
+            gap_text("All checks pass now,"),
+            with_block(answer("All checks pass now, ship it."), Some(5)),
+        ],
+        &lines,
+    );
+    assert_eq!(
+        (r.earlier_version_gaps, r.duplicates),
+        (1, 1),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[test]
+fn a_word_prefix_gap_of_an_answer_without_a_block_id_is_a_duplicate() {
+    // RED (ruling A): the prefix test is gone, no id is no proof.
+    let lines = [
+        typed("go", 1),
+        assistant_text("The deploy finished and all checks are green now.", 2),
+    ];
+    let r = check(
+        &[
+            user("go"),
+            gap_text("The deploy finished and all"),
+            answer("The deploy finished and all checks are green now."),
+        ],
+        &lines,
+    );
+    assert_eq!(
+        (r.earlier_version_gaps, r.duplicates),
+        (0, 1),
+        "{:?}",
+        r.problems
+    );
+}
+
+#[test]
+fn a_prefix_gap_before_its_prompt_takes_no_item_by_equal_text() {
+    // RED (decision 48): the gap is the old text of the prompt right after it. Another prompt of
+    // the transcript has the same words as the whole gap, that is equal text and no proof, so
+    // that item stays missing.
+    let lines = [
+        typed("please run the whole", 1),
+        typed("please run the whole suite once more", 2),
+    ];
+    let r = check(
+        &[
+            gap_text("please run the whole"),
+            user("please run the whole suite once more"),
+        ],
+        &lines,
+    );
+    assert_eq!(r.missing, 1, "{:?}", r.problems);
+    assert_eq!(r.gaps.get("unclassified"), Some(&1), "{}", r.line());
 }

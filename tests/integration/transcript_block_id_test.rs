@@ -78,11 +78,25 @@ fn a_gap_that_never_lived_in_the_window_has_no_block() {
 
 #[test]
 fn a_superseded_row_names_the_seq_of_the_entry_that_holds_it() {
+    // The running call and its finished form are one window block, so the finished block holds
+    // the call by its id (decision 48: a row with no id is held by nothing).
     let mut l = Ledger::new();
-    l.align(&[user("a"), answer("b"), unknown("final words")], 1000)
-        .unwrap();
     l.align(
-        &[user("a"), answer("b"), answer("final words are here")],
+        &[
+            user("a"),
+            tool(
+                ToolState::Running,
+                "Fetch(https://example.org/docs)\n⎿  Fetching…",
+            ),
+        ],
+        1000,
+    )
+    .unwrap();
+    l.align(
+        &[
+            user("a"),
+            done("Fetch(https://example.org/docs)\n⎿  final words are here"),
+        ],
         2000,
     )
     .unwrap();
@@ -98,6 +112,24 @@ fn a_superseded_row_names_the_seq_of_the_entry_that_holds_it() {
         "{:?}",
         done.entries
     );
+}
+
+#[test]
+fn a_replaced_row_with_no_block_id_is_uncategorised_and_names_no_holder() {
+    // Two blocks that share no id: the later one starts with the words of the earlier row, which
+    // is no identity (decision 48), so the row stays a gap and no entry holds it.
+    let mut l = Ledger::new();
+    l.align(&[user("a"), answer("b"), unknown("final words")], 1000)
+        .unwrap();
+    l.align(
+        &[user("a"), answer("b"), answer("final words are here")],
+        2000,
+    )
+    .unwrap();
+    let done = l.finish_with(&|_| None, &|_| Vec::new());
+    assert_eq!(done.fated.len(), 1, "{:?}", done.fated);
+    assert_eq!(done.fated[0].0, "uncategorised");
+    assert_eq!(done.fate_holders, vec![None]);
 }
 
 #[test]
@@ -183,8 +215,8 @@ mod lines {
         let r = check(
             &[
                 turn(0, TurnRole::User, "go", 10),
-                gap(1, head(85), Some(11)),
-                gap(2, head(100), Some(12)),
+                gap(1, head(85), Some(13)),
+                gap(2, head(100), Some(13)),
                 turn(3, TurnRole::Assistant, ANSWER, 13),
             ],
             &lines,
@@ -199,8 +231,8 @@ mod lines {
         assert_eq!(
             ids,
             vec![
-                (Some(1), Some(11), Some(3), Some(13)),
-                (Some(2), Some(12), Some(3), Some(13))
+                (Some(1), Some(13), Some(3), Some(13)),
+                (Some(2), Some(13), Some(3), Some(13))
             ],
             "{:?}",
             r.listed
@@ -228,6 +260,34 @@ mod lines {
             .unwrap_or_else(|| panic!("a duplicate {:?}", r.problems));
         let ids: Vec<_> = r.line_ids.iter().filter(|l| l.problem).collect();
         assert_eq!((ids[at].entry, ids[at].block), (Some(2), Some(12)));
+    }
+
+    #[test]
+    fn a_duplicate_of_a_gap_line_names_the_gap_and_the_turn_that_took_the_item() {
+        let lines = [typed("go", 1), assistant_text(ANSWER, 2)];
+        let r = check(
+            &[
+                turn(0, TurnRole::User, "go", 10),
+                gap(1, ANSWER, Some(11)),
+                turn(2, TurnRole::Assistant, ANSWER, 13),
+            ],
+            &lines,
+        );
+        let at = r
+            .problems
+            .iter()
+            .position(|p| p.starts_with("duplicate of a gap"))
+            .unwrap_or_else(|| panic!("a duplicate of a gap {:?}", r.problems));
+        let ids: Vec<_> = r.line_ids.iter().filter(|l| l.problem).collect();
+        assert_eq!(
+            (
+                ids[at].entry,
+                ids[at].block,
+                ids[at].turn_entry,
+                ids[at].turn_block
+            ),
+            (Some(1), Some(11), Some(2), Some(13))
+        );
     }
 
     #[test]

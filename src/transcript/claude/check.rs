@@ -67,11 +67,8 @@ fn image_count(text: &str) -> usize {
 }
 
 /// The gap holds the start of the user turn right after it, at a word boundary: a prompt that
-/// grew left its old text behind (decision 52 for prompts). Position decides, text alone does not.
-fn is_old_prompt_text(gap: &Entry, next: Option<&Entry>) -> bool {
-    let Some(next) = next.filter(|e| e.role() == Role::User && e.reason().is_none()) else {
-        return false;
-    };
+/// grew left its old text behind. Position decides, text alone does not.
+fn is_prefix_gap(gap: &Entry, next: &Entry) -> bool {
     let old = collapse(gap.text().unwrap_or_default());
     let new = collapse(next.text().unwrap_or_default());
     !old.is_empty()
@@ -106,6 +103,11 @@ enum Pick {
     None,
 }
 
+/// The items each entry holds after a pass, by the entry's seq.
+type Pairings = BTreeMap<u64, BTreeSet<usize>>;
+/// The problem and listed lines of a pass at each entry, by the entry's seq.
+type Fates = BTreeMap<u64, Vec<String>>;
+
 struct Matcher<'a> {
     items: &'a [Item],
     /// Per item, when its session started (PLAN P1d), `None` without a session id.
@@ -113,6 +115,20 @@ struct Matcher<'a> {
     /// The items a candidate was refused for, a row drawn before their session started (PLAN P1d
     /// part 2): each counts once, however many passes refused it.
     refused: RefCell<BTreeSet<usize>>,
+    /// In pass 2 every item stamped past the upper end + 600 s (PLAN P1d after-end half): no row
+    /// of the recording can show them, every candidate with one goes.
+    refuse_late: BTreeSet<usize>,
+    /// Per entry seq, the late items of the candidates `refuse_late` dropped, for the cause.
+    dropped: RefCell<BTreeMap<u64, BTreeSet<usize>>>,
+    /// Per late item pass 1 held (L1), the seq of the row that held it, set on the final matcher
+    /// for the listing.
+    late_held: BTreeMap<usize, u64>,
+    /// Per item of `late_held`, the fields part of its refused line: held-after-file-end and its
+    /// item-placed lines of pass 1, to its columns in the final pass.
+    late_fields: BTreeMap<usize, String>,
+    /// The recording end as known before any hold (PLAN TRUE END): only its upper end and the
+    /// floor past it are used, they do not depend on the holds.
+    floor_end: End,
     runs: Vec<Vec<usize>>,
     results: HashMap<&'a str, i64>,
     start_ms: i64,
@@ -180,6 +196,14 @@ fn ids_of(entry: &Entry) -> LineIds {
     LineIds {
         entry: Some(entry.seq()),
         block: entry.block(),
+        ..LineIds::default()
+    }
+}
+
+/// The ids of a line about an item, not an entry.
+fn item_ids(at: usize) -> LineIds {
+    LineIds {
+        item: Some(at),
         ..LineIds::default()
     }
 }
@@ -365,7 +389,20 @@ impl<'a> Matcher<'a> {
                     .filter(|&u| self.session_start[u].is_some_and(|s| s > drawn))
                     .collect();
                 self.refused.borrow_mut().extend(&early);
-                early.is_empty()
+                let late: Vec<usize> = c
+                    .used
+                    .iter()
+                    .copied()
+                    .filter(|u| self.refuse_late.contains(u))
+                    .collect();
+                if !late.is_empty() {
+                    self.dropped
+                        .borrow_mut()
+                        .entry(entry.seq())
+                        .or_default()
+                        .extend(late.iter());
+                }
+                early.is_empty() && late.is_empty()
             })
             .collect()
     }
@@ -880,20 +917,18 @@ impl<'a> Matcher<'a> {
             return;
         }
         let turn = collapse(entry.text().unwrap_or_default());
-        let earlier = |GapText { text: g, .. }: &GapText| {
-            g.len() < turn.len() && turn.starts_with(g.as_str()) && turn[g.len()..].starts_with(' ')
-        };
-        // Each gap is told by itself, so the count never depends on the order the gaps were drawn
-        // in (O1a): an earlier version, a queue preview or a copy.
+        // An earlier version of a turn is proven by the window block id alone (decisions 48 and 52,
+        // D1): the gap and the turn came from the same block and the text changed. A running mark,
+        // a word prefix or equal text prove nothing. One earlier version per distinct text, each
+        // further equal gap is a copy.
+        let mut versions = HashSet::new();
         for g in &texts {
             let one = std::slice::from_ref(g);
+            let same_block = g.block.is_some() && g.block == entry.block();
             match entry.role() {
-                Role::Assistant | Role::Tool if earlier(g) => {
-                    self.report.earlier_version_gaps += 1;
-                    self.list_each("earlier-version-gaps", entry, one);
-                }
-                // The converter marked the gap as a running version of a tool row, the call is the key.
-                Role::Tool if g.running => {
+                Role::Assistant | Role::Tool
+                    if same_block && g.text != turn && versions.insert(g.text.clone()) =>
+                {
                     self.report.earlier_version_gaps += 1;
                     self.list_each("earlier-version-gaps", entry, one);
                 }
@@ -918,7 +953,15 @@ impl<'a> Matcher<'a> {
                 }
                 _ => {
                     self.report.duplicates += 1;
-                    self.problem("duplicate of a gap", entry);
+                    // The gap is the line's entry, the turn that took the item is its turn_entry.
+                    let ids = LineIds {
+                        entry: Some(g.seq),
+                        block: g.block,
+                        turn_entry: Some(entry.seq()),
+                        turn_block: entry.block(),
+                        ..LineIds::default()
+                    };
+                    self.push_problem(problem_text("duplicate of a gap", entry), ids);
                 }
             }
         }
@@ -1064,7 +1107,8 @@ impl<'a> Matcher<'a> {
                 && c.used
                     .iter()
                     .any(|&u| matches!(self.items[u], Item::Part { .. }));
-            if !preview_answer && c.used.iter().all(|&u| self.drawn_whole(entry, u)) {
+            let holds = !preview_answer && c.used.iter().all(|&u| self.drawn_whole(entry, u));
+            if holds {
                 self.place(&c.used, entry);
                 self.gap_paired.extend(c.used.iter().copied());
             }
@@ -1077,7 +1121,7 @@ impl<'a> Matcher<'a> {
                     id: self.gaps_seen,
                     time_ms: entry.time_ms(),
                     seq: entry.seq(),
-                    running: entry.is_running_version(),
+                    holds,
                 });
             }
         }
@@ -1173,45 +1217,239 @@ impl<'a> Matcher<'a> {
         self.report.after_recording_unproven = found.after_unproven;
     }
 
-    /// One listed line per item a row was drawn too early for, with the row that holds it at the
-    /// end, and its count for the `refused` line (PLAN P1d part 2).
+    /// One listed line per refused item and part, with the row that holds it at the end, and the
+    /// counts of the `refused` line (PLAN P1d part 2): before-session for a row drawn before the
+    /// item's session started, after-recording for an item stamped past the upper end + 600 s.
     fn refusals(&mut self) {
-        let refused = self.refused.take();
-        for &at in &refused {
-            let item = &self.items[at];
-            let line = match item {
-                Item::Thinking { words, .. } => {
-                    let head: String = collapse(&words.join(" ")).chars().take(70).collect();
-                    format!("thinking {head}")
-                }
-                other => {
-                    describe(other).map_or(String::new(), |l| l["missing: ".len()..].to_string())
-                }
-            };
-            let mut state = if self.turn_paired.contains(&at) || self.gap_paired.contains(&at) {
-                let seq = self
-                    .placed
-                    .get(&at)
-                    .map_or("none".to_string(), |p| p.0.to_string());
-                format!("held by seq {seq}")
-            } else {
-                "not held".to_string()
-            };
-            let past = ts_of(item) - self.end_ms;
+        let early = self.refused.take();
+        let late: Vec<usize> = self.late_held.keys().copied().collect();
+        for &at in &early {
+            let mut state = self.held_state(at);
+            let past = ts_of(&self.items[at]) - self.end_ms;
             if past > 0 {
                 state += &format!(", stamp after end, margin {:.3}", past as f64 / 1000.0);
             }
-            let text = format!(
-                "listed: refused-before-session: {line} [{state}] {}",
+            self.list_refused("before-session", at, &state, "");
+        }
+        for &at in &late {
+            let upper = self.floor_end.upper.unwrap_or(self.end_ms);
+            let past = ts_of(&self.items[at]) - upper;
+            let seq = self.late_held[&at];
+            // Only pass 1 holds a late item, the hold the check without this rule counts as
+            // held-after-file-end.
+            let state = format!(
+                "held by seq {seq} in pass 1, margin {:.3}",
+                past as f64 / 1000.0
+            );
+            let fields = self.late_fields.get(&at).cloned().unwrap_or_default();
+            self.list_refused("after-recording", at, &state, &fields);
+        }
+        self.report.refused_before_session = early.len() as u64;
+        self.report.refused_after_recording = late.len() as u64;
+    }
+
+    /// `held by seq S` with the row that holds the item at the end, or `not held`.
+    fn held_state(&self, at: usize) -> String {
+        if self.turn_paired.contains(&at) || self.gap_paired.contains(&at) {
+            let seq = self
+                .placed
+                .get(&at)
+                .map_or("none".to_string(), |p| p.0.to_string());
+            format!("held by seq {seq}")
+        } else {
+            "not held".to_string()
+        }
+    }
+
+    /// The problem and listed lines of a pass that sit at an entry, and the items it holds as a
+    /// turn, sorted, by the entry's seq.
+    fn fates_by_seq(&self) -> Fates {
+        let mut out: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        for line in self.report.problems.iter().chain(&self.report.listed) {
+            let seq = line
+                .rsplit_once("[seq ")
+                .and_then(|(_, rest)| rest.split(',').next())
+                .and_then(|n| n.parse().ok());
+            if let Some(seq) = seq {
+                out.entry(seq).or_default().push(line.clone());
+            }
+        }
+        // The matched counts of the check line move with the items a turn holds: one entry per
+        // item, in the `listed: <column>:` form so `column_of` names its column. Never printed.
+        // ponytail: a pseudo line, a struct per entry if the fates need more than columns.
+        for (&at, &(seq, _)) in &self.placed {
+            if self.turn_paired.contains(&at) {
+                let column = match self.items[at] {
+                    Item::Typed { .. } => "prompts",
+                    Item::Part { .. } => "answers",
+                    Item::ToolUse { .. } | Item::Notice { .. } => "tools",
+                    Item::Result { .. } | Item::Thinking { .. } => continue,
+                };
+                out.entry(seq)
+                    .or_default()
+                    .push(format!("listed: {column}: item {at}"));
+            }
+        }
+        for lines in out.values_mut() {
+            lines.sort();
+        }
+        out
+    }
+
+    /// The items each entry holds at the end of a pass, by the entry's seq.
+    fn pairings(&self) -> Pairings {
+        let mut out: BTreeMap<u64, BTreeSet<usize>> = BTreeMap::new();
+        for (&at, &(seq, _)) in &self.placed {
+            if self.turn_paired.contains(&at) {
+                out.entry(seq).or_default().insert(at);
+            }
+        }
+        // Several gaps can hold one item, `placed` keeps only the last.
+        for (&at, gaps) in &self.gap_texts {
+            for g in gaps.iter().filter(|g| g.holds) {
+                out.entry(g.seq).or_default().insert(at);
+            }
+        }
+        out
+    }
+
+    /// One listed line per entry whose pairing differs between the first and the last pass,
+    /// besides the late items it lost (PLAN P1d after-end half): what it held, what it holds now,
+    /// and whether it lost a refused item or moved as a knock-on.
+    fn moved_pairings(
+        &mut self,
+        entries: &[Entry],
+        first: &Pairings,
+        first_fates: &Fates,
+        late: &BTreeSet<usize>,
+    ) {
+        let last = self.pairings();
+        let last_fates = self.fates_by_seq();
+        let no_lines = Vec::new();
+        let none = BTreeSet::new();
+        let name = |s: &BTreeSet<usize>| {
+            if s.is_empty() {
+                "none".to_string()
+            } else {
+                s.iter().map(usize::to_string).collect::<Vec<_>>().join(",")
+            }
+        };
+        for entry in entries {
+            let old = first.get(&entry.seq()).unwrap_or(&none);
+            let new = last.get(&entry.seq()).unwrap_or(&none);
+            let before = first_fates.get(&entry.seq()).unwrap_or(&no_lines);
+            let after = last_fates.get(&entry.seq()).unwrap_or(&no_lines);
+            let kept: BTreeSet<usize> = old.difference(late).copied().collect();
+            if &kept == new && before == after {
+                continue;
+            }
+            let lost: BTreeSet<usize> = old.intersection(late).copied().collect();
+            let dropped = self.dropped.borrow().get(&entry.seq()).cloned();
+            let cause = match dropped {
+                _ if !lost.is_empty() => format!("refused item {}", name(&lost)),
+                Some(d) => format!("dropped late candidate {}", name(&d)),
+                None => "knock-on".to_string(),
+            };
+            let fields = format!("fields {} to {}", fields_of(before), fields_of(after));
+            let line = if &kept == new {
+                self.report.changed_fates += 1;
+                format!(
+                    "listed: changed-fate: {:?} cause {cause} {} {fields}",
+                    entry.role(),
+                    at_entry(entry)
+                )
+            } else {
+                self.report.moved_pairings += 1;
+                format!(
+                    "listed: moved-pairing: {:?} from {} to {}, cause {cause} {} {fields}",
+                    entry.role(),
+                    name(old),
+                    name(new),
+                    at_entry(entry)
+                )
+            };
+            self.push_listed(line, ids_of(entry));
+        }
+    }
+
+    /// The check-line columns of every item, `none` for a held one or one in no count: its fate,
+    /// and its lines placed at the item (`[after seq`), which no entry's lines take.
+    fn item_columns(&self) -> Vec<String> {
+        let (folded, covered) = self.folded_and_covered();
+        let mut cols: Vec<Vec<&str>> = fates(self.items, &covered, &folded, &self.span(), &ts_of)
+            .into_iter()
+            .zip(self.items)
+            .map(|(fate, item)| match fate {
+                Some(f) if describe(item).is_some() => f.columns().split(',').collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        let (mut problems, mut listed) = (self.report.problems.iter(), self.report.listed.iter());
+        for ids in &self.report.line_ids {
+            let line = if ids.problem {
+                problems.next()
+            } else {
+                listed.next()
+            };
+            if let (Some(line), Some(at)) = (line, ids.item) {
+                if !line.contains("[seq ") {
+                    cols[at].extend(column_of(line));
+                }
+            }
+        }
+        cols.into_iter().map(join_fields).collect()
+    }
+
+    /// One listed line per item whose own column differs between pass 1 and the final pass,
+    /// besides the refused late items, whose refused line carries them (PLAN P1d after-end 2.2f).
+    fn changed_items(&mut self, first: &[String]) {
+        let last = self.item_columns();
+        for (at, (old, new)) in first.iter().zip(&last).enumerate() {
+            if self.late_held.contains_key(&at) {
+                // Held in pass 1, so in no item column then but its item-placed lines.
+                let mut from: Vec<&str> = old.split(',').filter(|c| *c != "none").collect();
+                from.push("held-after-file-end");
+                let fields = format!("fields {} to {new}", join_fields(from));
+                self.late_fields.insert(at, fields);
+                continue;
+            }
+            if old == new {
+                continue;
+            }
+            self.report.changed_items += 1;
+            let line = format!(
+                "listed: changed-item: {} [item {at}] {} fields {old} to {new}",
+                self.head(at),
                 self.after(at)
             );
-            let ids = LineIds {
-                item: Some(at),
-                ..LineIds::default()
-            };
-            self.push_listed(text, ids);
+            self.push_listed(line, item_ids(at));
         }
-        self.report.refused_before_session = refused.len() as u64;
+    }
+
+    /// `<kind> <head>` of an item, as its missing line names it.
+    fn head(&self, at: usize) -> String {
+        match &self.items[at] {
+            Item::Thinking { words, .. } => {
+                let head: String = collapse(&words.join(" ")).chars().take(70).collect();
+                format!("thinking {head}")
+            }
+            other => describe(other).map_or(String::new(), |l| l["missing: ".len()..].to_string()),
+        }
+    }
+
+    /// One refused line. `fields` (the check fields the item leaves and enters) closes it when set.
+    fn list_refused(&mut self, part: &str, at: usize, state: &str, fields: &str) {
+        let line = self.head(at);
+        let tail = if fields.is_empty() {
+            String::new()
+        } else {
+            format!(" {fields}")
+        };
+        let text = format!(
+            "listed: refused-{part}: {line} [{state}] {}{tail}",
+            self.after(at)
+        );
+        self.push_listed(text, item_ids(at));
     }
 
     /// For the loss gauge: one JSON line per prompt, answer part, call, notice and thinking block, whether a turn, a gap
@@ -1303,7 +1541,8 @@ struct GapText {
     /// When the gap was drawn, a queue preview is drawn before its message is delivered.
     time_ms: u64,
     seq: u64,
-    running: bool,
+    /// The gap holds the item, it does not only keep its text.
+    holds: bool,
 }
 
 /// Match `entries` against the Claude Code transcript `jsonl`. `start_ms` and `end_ms` are the
@@ -1351,6 +1590,80 @@ pub fn check_against_clock(
     if items.is_empty() {
         return Err("the transcript holds no messages".to_string());
     }
+    // A hold of an item stamped past the upper end + 600 s is refused (PLAN P1d after-end half).
+    // Pass 1 matches as before, its late holds are listed. If there are any, pass 2 refuses every
+    // item past the floor and is final, so a freed row can not move to the next late item.
+    let floor = recording_end(end_ms, clock.clamped, clock.file_end_ms, &[], 0).0;
+    let run = |refuse: BTreeSet<usize>| {
+        matched(
+            entries,
+            &items,
+            &read.session_start,
+            clock,
+            widths,
+            screen,
+            refuse,
+        )
+    };
+    let mut m = run(BTreeSet::new());
+    let held: BTreeMap<usize, u64> = m
+        .turn_paired
+        .iter()
+        .chain(&m.gap_paired)
+        .filter(|&&at| floor.past_floor(ts_of(&items[at])))
+        .map(|&at| (at, m.placed.get(&at).map_or(0, |p| p.0)))
+        .collect();
+    m.report.passes = 1;
+    if !held.is_empty() {
+        let (pairs, fates) = (m.pairings(), m.fates_by_seq());
+        let late: BTreeSet<usize> = (0..items.len())
+            .filter(|&at| floor.past_floor(ts_of(&items[at])))
+            .collect();
+        let columns = m.item_columns();
+        m = run(late);
+        m.report.passes = 2;
+        let l1: BTreeSet<usize> = held.keys().copied().collect();
+        m.late_held = held;
+        m.moved_pairings(entries, &pairs, &fates, &l1);
+        m.changed_items(&columns);
+    }
+    m.end_note();
+    m.missing();
+    m.refusals();
+    if m.resume_pending {
+        m.report.wrong += 1;
+        let at = std::mem::take(&mut m.resume_at);
+        m.push_problem(
+            format!("end of run, /resume was not followed by a turn: {at}"),
+            LineIds::default(),
+        );
+    }
+    m.totals();
+    m.coverage();
+    let (problems, listed) = (m.report.problems.len(), m.report.listed.len());
+    let problem_ids = m.report.line_ids.iter().filter(|l| l.problem).count();
+    if problem_ids != problems || m.report.line_ids.len() - problem_ids != listed {
+        return Err(format!(
+            "check line ids out of step: {problem_ids} of {problems} problems, {} of {listed} listed",
+            m.report.line_ids.len() - problem_ids
+        ));
+    }
+    m.report.sessions = sessions(&read.starts, &read.session_start, start_ms);
+    Ok(m.report)
+}
+
+/// One matching of every entry against the items, refusing every candidate that uses an item of
+/// `refuse_late`: the passes up to the late running rows, the rest reads the result.
+fn matched<'a>(
+    entries: &'a [Entry],
+    items: &'a [Item],
+    session_start: &'a [Option<i64>],
+    clock: &crate::transcript::Clock,
+    widths: &'a [usize],
+    screen: &str,
+    refuse_late: BTreeSet<usize>,
+) -> Matcher<'a> {
+    let (start_ms, end_ms) = (clock.start_ms, clock.end_ms);
     let results = items
         .iter()
         .filter_map(|i| {
@@ -1362,10 +1675,15 @@ pub fn check_against_clock(
         })
         .collect();
     let mut m = Matcher {
-        runs: runs(&items),
-        items: &items,
-        session_start: &read.session_start,
+        runs: runs(items),
+        items,
+        session_start,
         refused: RefCell::new(BTreeSet::new()),
+        refuse_late,
+        dropped: RefCell::new(BTreeMap::new()),
+        late_held: BTreeMap::new(),
+        late_fields: BTreeMap::new(),
+        floor_end: recording_end(end_ms, clock.clamped, clock.file_end_ms, &[], 0).0,
         results,
         start_ms,
         end_ms,
@@ -1385,7 +1703,7 @@ pub fn check_against_clock(
         label_claimed: HashSet::new(),
         gap_texts: HashMap::new(),
         gaps_seen: 0,
-        repeats: repeats(&items),
+        repeats: repeats(items),
         widths,
         screen: Screen::new(screen, entries.iter().filter_map(Entry::text)),
         claimed: HashSet::new(),
@@ -1429,13 +1747,13 @@ pub fn check_against_clock(
         match (entry.role(), entry.reason()) {
             (Role::Gap, Some(reason)) => {
                 *m.report.gaps.entry(gap_name(reason)).or_default() += 1;
-                if reason == GapReason::Unclassified {
-                    if is_old_prompt_text(entry, entries.get(at + 1)) {
-                        m.report.earlier_version_gaps += 1;
-                        m.list_entry("earlier-version-gaps", entry);
-                    } else {
-                        m.gap(entry);
-                    }
+                // A gap that is a word prefix of the user prompt right after it is that prompt's
+                // old text. Equal text is no proof (decision 48), so it takes no item at all.
+                let old_prompt = entries
+                    .get(at + 1)
+                    .is_some_and(|next| next.role() == Role::User && is_prefix_gap(entry, next));
+                if reason == GapReason::Unclassified && !old_prompt {
+                    m.gap(entry);
                 }
             }
             _ => {
@@ -1453,29 +1771,58 @@ pub fn check_against_clock(
     m.gap_copies_no_turn();
     m.judge_age_doubts();
     m.judge_late_running();
-    m.end_note();
-    m.missing();
-    m.refusals();
-    if m.resume_pending {
-        m.report.wrong += 1;
-        let at = std::mem::take(&mut m.resume_at);
-        m.push_problem(
-            format!("end of run, /resume was not followed by a turn: {at}"),
-            LineIds::default(),
-        );
+    m
+}
+
+/// The check fields of problem and listed lines, by the check-line column names, one per line,
+/// sorted, repeats kept, `none` without any.
+fn fields_of<'l>(lines: impl IntoIterator<Item = &'l String>) -> String {
+    join_fields(lines.into_iter().filter_map(|l| column_of(l)).collect())
+}
+
+fn join_fields(mut out: Vec<&str>) -> String {
+    out.sort_unstable();
+    if out.is_empty() {
+        "none".to_string()
+    } else {
+        out.join(",")
     }
-    m.totals();
-    m.coverage();
-    let (problems, listed) = (m.report.problems.len(), m.report.listed.len());
-    let problem_ids = m.report.line_ids.iter().filter(|l| l.problem).count();
-    if problem_ids != problems || m.report.line_ids.len() - problem_ids != listed {
-        return Err(format!(
-            "check line ids out of step: {problem_ids} of {problems} problems, {} of {listed} listed",
-            m.report.line_ids.len() - problem_ids
-        ));
+}
+
+/// The check-line column of one line: a problem line names its rule before the colon, a listed
+/// line its bucket.
+// ponytail: the rule to column table mirrors RULES in scripts/gate_listing.py, change both together.
+fn column_of(line: &str) -> Option<&str> {
+    const RULES: &[(&str, &str)] = &[
+        ("no match", "wrong"),
+        ("order", "wrong"),
+        ("group rows leave calls", "wrong"),
+        ("resume not followed by a redrawn turn", "wrong"),
+        ("thinking block of another prompt span", "wrong"),
+        ("end of run, /resume was not followed by a turn", "wrong"),
+        ("duplicate of a gap", "duplicates"),
+        ("gap duplicates a turn", "duplicates"),
+        ("duplicate", "duplicates"),
+        ("stale running", "stale-running"),
+        ("wrong flag", "wrong-flags"),
+        ("missing flag", "missing-flags"),
+        (
+            "ambiguous flag, an old and a new window fit (wrong flag)",
+            "wrong-flags",
+        ),
+        (
+            "ambiguous flag, an old and a new window fit (missing flag)",
+            "missing-flags",
+        ),
+        ("missing:", "missing"),
+    ];
+    if let Some(rest) = line.strip_prefix("listed: ") {
+        return rest.split(':').next();
     }
-    m.report.sessions = sessions(&read.starts, &read.session_start, start_ms);
-    Ok(m.report)
+    RULES.iter().find_map(|(rule, column)| {
+        let tail = line.strip_prefix(rule)?;
+        (rule.ends_with(':') || tail.starts_with([':', ' ', ','])).then_some(*column)
+    })
 }
 
 /// `session start <first 8 of the id> <secs on the cast clock>` per session, for the gate to

@@ -69,6 +69,9 @@ pub struct CheckReport {
     /// Gaps paired with the repeat of a continued session instead of its earlier copy, by place
     /// (PLAN 8.5). Counted so no repeat the check takes stays silent.
     pub continued_repeat: u64,
+    /// From the conversion: block copies dropped as scroll-back redraws (decision 63), counted
+    /// and listed, no failure.
+    pub scrollback_redraw: u64,
     /// Gap copies of an item that no turn took, beyond the first copy. They are no duplicate (a
     /// gap alone is one drawing repeated) but they are counted, so `duplicates 0` hides none.
     pub gap_copies_no_turn: u64,
@@ -95,6 +98,21 @@ pub struct CheckReport {
     /// Items a row was drawn too early for, before their session started (PLAN P1d part 2), each
     /// once. Not in `ok`: the refused candidate holds nothing.
     pub refused_before_session: u64,
+    /// Items stamped more than 600 s past the upper end of the recording that a candidate was
+    /// refused for (PLAN P1d after-end half), each once. Not in `ok`: the item lands in
+    /// after-recording.
+    pub refused_after_recording: u64,
+    /// Entries whose pairing the rematch after a refused late hold changed, besides the refused
+    /// item itself (PLAN P1d after-end half), one listed line each.
+    pub moved_pairings: u64,
+    /// Entries that hold the same items after the rematch but whose problem or listed lines
+    /// changed, one listed line each (PLAN P1d after-end half).
+    pub changed_fates: u64,
+    /// Items whose own column (missing, pre-start-unproven, after-recording-unproven or a
+    /// missing-left-out reason) the rematch changed, besides the refused items, one listed line each.
+    pub changed_items: u64,
+    /// Matching passes the check ran, 1 when no late hold was refused.
+    pub passes: u64,
 }
 
 impl CheckReport {
@@ -112,15 +130,26 @@ impl CheckReport {
     }
 
     /// The refusals by cause, printed right after the check line for the gate.
+    /// The `moved pairings` line, printed right after the `refused` line.
+    pub fn moved_line(&self) -> String {
+        format!(
+            "moved pairings {} changed fates {} changed items {} passes {}",
+            self.moved_pairings, self.changed_fates, self.changed_items, self.passes
+        )
+    }
+
     pub fn refused_line(&self) -> String {
-        format!("refused before-session {}", self.refused_before_session)
+        format!(
+            "refused before-session {} after-recording {}",
+            self.refused_before_session, self.refused_after_recording
+        )
     }
 
     /// The report as one line.
     pub fn line(&self) -> String {
         let gap = |name: &str| self.gaps.get(name).copied().unwrap_or(0);
         format!(
-            "check: prompts {}/{} answers {}/{} tools {}/{} wrong {} duplicates {} stale-running {} gaps collapsed={} cut={} unseen={} unclassified={} redrawn={} redrawn-turns {} wrong-flags {} missing-flags {} missing {} after-recording-unproven {} stale-running-unproven {} held-after-file-end {} end-contradiction {} erased-unsettled {} overwritten-vanished {} unverified {} earlier-version-gaps {} queued-preview-gaps {} queued-preview-found {} pre-start-unproven {} answers-from-thinking {} gap-copies-no-turn {} continued-repeat {}",
+            "check: prompts {}/{} answers {}/{} tools {}/{} wrong {} duplicates {} stale-running {} gaps collapsed={} cut={} unseen={} unclassified={} redrawn={} redrawn-turns {} wrong-flags {} missing-flags {} missing {} after-recording-unproven {} stale-running-unproven {} held-after-file-end {} end-contradiction {} erased-unsettled {} overwritten-vanished {} unverified {} earlier-version-gaps {} scrollback-redraw {} queued-preview-gaps {} queued-preview-found {} pre-start-unproven {} answers-from-thinking {} gap-copies-no-turn {} continued-repeat {}",
             self.prompts.0, self.prompts.1, self.answers.0, self.answers.1, self.tools.0, self.tools.1,
             self.wrong, self.duplicates, self.stale_running,
             gap("collapsed"), gap("cut"), gap("unseen"), gap("unclassified"), gap("redrawn"),
@@ -128,7 +157,7 @@ impl CheckReport {
             self.after_recording_unproven, self.stale_running_unproven,
             self.held_after_file_end, self.end_contradiction,
             self.erased_unsettled, self.overwritten_vanished, self.unverified,
-            self.earlier_version_gaps, self.queued_preview_gaps, self.queued_preview_found,
+            self.earlier_version_gaps, self.scrollback_redraw, self.queued_preview_gaps, self.queued_preview_found,
             self.pre_start_unproven, self.answers_from_thinking, self.gap_copies_no_turn,
             self.continued_repeat
         )

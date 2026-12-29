@@ -282,9 +282,9 @@ fn write_unshown(
     std::fs::write(path, out).map_err(|e| format!("cannot write {path}: {e}"))
 }
 
-/// Every drop of every dropped text with its page time, and every replaced block with its fate
-/// and time, one JSON line each, for the gate listing. Opt-in by `AGR_UNSHOWN_DROPS`, the debug
-/// listing itself stays as it was.
+/// Every drop of every dropped text with its page time, every replaced block with its fate and
+/// time, and every scroll-back redraw with its holder, one JSON line each, for the gate listing.
+/// Opt-in by `AGR_UNSHOWN_DROPS`, the debug listing itself stays as it was.
 fn write_drops(report: &agr::transcript::Report, path: &Path) -> Result<(), String> {
     let mut out = String::new();
     for d in &report.drop_log {
@@ -294,6 +294,10 @@ fn write_drops(report: &agr::transcript::Report, path: &Path) -> Result<(), Stri
     for (i, (fate, time, text)) in report.fated.iter().enumerate() {
         let holder = report.fate_holders.get(i).copied().flatten();
         let line = serde_json::json!({"kind": "fate", "fate": fate, "text": text, "time": time, "holder_seq": holder});
+        out.push_str(&format!("{line}\n"));
+    }
+    for d in &report.scrollback_redraw {
+        let line = serde_json::json!({"kind": "scrollback-redraw", "text": d.text, "time": d.time_ms, "seq": d.seq, "holder_seq": d.holder_seq});
         out.push_str(&format!("{line}\n"));
     }
     std::fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
@@ -347,6 +351,7 @@ fn run_check(
     }
     eprintln!("{}", report.line());
     eprintln!("{}", report.refused_line());
+    eprintln!("{}", report.moved_line());
     if let Some(note) = &report.end_note {
         eprintln!("{note}");
     }

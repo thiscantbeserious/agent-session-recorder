@@ -10,7 +10,7 @@
 //! text never covers, text and neighbours cannot say which occurrence a page shows. A top cut
 //! that continues exactly one ledger block is stitched into it.
 
-use super::matching::{identity, stitch};
+use super::matching::{collapse, identity, stitch};
 use super::{Body, Gap, Item, Ledger};
 use crate::transcript::{Block, BlockKind};
 use std::collections::{HashMap, HashSet};
@@ -28,6 +28,8 @@ pub(super) struct Strip {
     blocks: Vec<Block>,
     known: Vec<bool>,
     time_ms: u64,
+    /// Every frame was drawn under the new-messages pill: a scroll-back view (decision 63).
+    scrollback: bool,
 }
 
 /// A block seen on overlay pages.
@@ -39,22 +41,34 @@ pub(super) struct Seen {
     count: usize,
     /// The blocks above it on its page, nearest first, to find a neighbour the ledger knows.
     up: Vec<String>,
+    /// Every page that showed this key was a scroll-back view (decision 63): the numbers of
+    /// those strips, `None` when a page of another kind showed it too.
+    scrollback: Option<Vec<usize>>,
 }
+
+/// A scroll-back block that is a redraw needs at least this many non-blank rows (decision 63).
+const REDRAW_MIN_ROWS: usize = 2;
 
 impl Ledger {
     /// A page the ledger does not place (an overlay, a tied or scrolled-up page): all its blocks,
     /// top to bottom, go to the store (see the module doc). Texts are compared by `identity`, the
     /// counter of a running tool row left out, so a ticking neighbour is the same key.
     pub fn skipped_page(&mut self, blocks: &[Block], time_ms: u64) {
-        self.stored_page(blocks, &vec![false; blocks.len()], time_ms);
+        self.stored_page(blocks, &vec![false; blocks.len()], time_ms, None);
     }
 
     /// A page the ledger does not place, as it shows its blocks: `skip[i]` blocks are neighbours
     /// of their page and only not stored (the strip's rows on the placed page). The keys of the
     /// stored blocks are built from the page as shown, so a skipped block never shifts them.
-    fn stored_page(&mut self, blocks: &[Block], skip: &[bool], time_ms: u64) {
+    fn stored_page(
+        &mut self,
+        blocks: &[Block],
+        skip: &[bool],
+        time_ms: u64,
+        scrollback: Option<Vec<usize>>,
+    ) {
         self.now_ms = self.now_ms.max(time_ms);
-        self.store(blocks, skip, time_ms, None);
+        self.store(blocks, skip, time_ms, None, scrollback);
     }
 
     /// A dialog page over the conversation (only unknown blocks): stored like `skipped_page`,
@@ -65,10 +79,18 @@ impl Ledger {
             &vec![false; blocks.len()],
             time_ms,
             Some(self.placed_pages),
+            None,
         );
     }
 
-    fn store(&mut self, blocks: &[Block], skip: &[bool], time_ms: u64, episode: Option<u64>) {
+    fn store(
+        &mut self,
+        blocks: &[Block],
+        skip: &[bool],
+        time_ms: u64,
+        episode: Option<u64>,
+        scrollback: Option<Vec<usize>>,
+    ) {
         let norms: Vec<String> = blocks.iter().map(identity).collect();
         // The rows of a dialog or a pager are no conversation blocks, their neighbours say
         // nothing: such a page is keyed by its texts alone.
@@ -105,7 +127,17 @@ impl Ledger {
             let Some(key) = key else { continue };
             let count = copies[key];
             match self.overlay_keys.get(key) {
-                Some(&at) => self.overlay[at].count = self.overlay[at].count.max(count),
+                Some(&at) => {
+                    let seen = &mut self.overlay[at];
+                    seen.count = seen.count.max(count);
+                    seen.scrollback = match (seen.scrollback.take(), &scrollback) {
+                        (Some(mut was), Some(now)) => {
+                            was.extend(now);
+                            Some(was)
+                        }
+                        _ => None,
+                    };
+                }
                 None => {
                     self.overlay_keys.insert(key.clone(), self.overlay.len());
                     self.overlay.push(Seen {
@@ -118,6 +150,7 @@ impl Ledger {
                             .cloned()
                             .chain(if alone { above.clone() } else { Vec::new() })
                             .collect(),
+                        scrollback: scrollback.clone(),
                     });
                 }
             }
@@ -127,11 +160,21 @@ impl Ledger {
     /// A strip of overlay frames, its blocks top to bottom and which of them lie on the placed
     /// page's own rows. Resolved at the end (see the module doc).
     pub fn scrolled(&mut self, blocks: &[Block], known: &[bool], time_ms: u64) {
+        self.push_strip(blocks, known, time_ms, false);
+    }
+
+    /// A strip drawn under the new-messages pill on every frame: a scroll-back view (decision 63).
+    pub fn scrolled_back(&mut self, blocks: &[Block], known: &[bool], time_ms: u64) {
+        self.push_strip(blocks, known, time_ms, true);
+    }
+
+    fn push_strip(&mut self, blocks: &[Block], known: &[bool], time_ms: u64, scrollback: bool) {
         self.now_ms = self.now_ms.max(time_ms);
         self.strips.push(Strip {
             blocks: blocks.to_vec(),
             known: known.to_vec(),
             time_ms,
+            scrollback,
         });
     }
 
@@ -176,14 +219,63 @@ impl Ledger {
         };
         let mut gaps = Gaps::default();
         let mut done: HashSet<Neighbours> = HashSet::new();
-        for strip in strips {
-            self.resolve_strip(strip, &known, &mut gaps, &mut done);
+        for (k, strip) in strips.into_iter().enumerate() {
+            self.resolve_strip(k, strip, &known, &mut gaps, &mut done);
         }
         let seen = std::mem::take(&mut self.overlay);
         self.overlay_keys.clear();
+        // The items are final here (the window is committed, later steps only add items): every
+        // whole row of what becomes output, collapsed, with the items that hold it.
+        let rows_of = |text: &str| -> Vec<String> {
+            text.lines()
+                .map(collapse)
+                .filter(|r| !r.is_empty())
+                .collect()
+        };
+        // Per item its rows in order, empty for an item that is no output.
+        let mut item_rows: Vec<Vec<String>> = vec![Vec::new(); self.items.len()];
+        // The items each row stands in, to find the candidates of a block by its first row.
+        let mut row_at: HashMap<String, Vec<usize>> = HashMap::new();
+        // (holder item, strip) pairs a redraw took.
+        let mut used: HashSet<(usize, usize)> = HashSet::new();
+        for (n, i) in self.items.iter().enumerate() {
+            let text = match &i.body {
+                Body::Block { block, .. } if block.kind != BlockKind::Cut => &block.text,
+                Body::Gap(Gap::Unclassified(t)) => t,
+                _ => continue,
+            };
+            item_rows[n] = rows_of(text);
+            for r in &item_rows[n] {
+                row_at.entry(r.clone()).or_default().push(n);
+            }
+        }
         for s in seen {
             if s.block.kind == BlockKind::Cut && self.stitch_overlay(&s.block) {
                 continue;
+            }
+            // A copy of a scroll-back block that an earlier item holds row for row is a redraw of
+            // it (decision 63): no gap, a record on that item. The item left the window at or
+            // before the block was seen, and covers one copy per strip, the other copies stay
+            // gaps. An item without a window block never left the window: it holds nothing.
+            let mut copies = s.count;
+            if let Some(strips) = &s.scrollback {
+                let rows = rows_of(&s.block.text);
+                let text = collapse(&s.block.text);
+                while copies > 0 {
+                    let free = |n: usize| {
+                        self.items[n].id.is_some_and(|id| {
+                            self.left_ms.get(&id).is_some_and(|&t| t <= s.time_ms)
+                        }) && strips.iter().all(|k| !used.contains(&(n, *k)))
+                    };
+                    let Some(holder) =
+                        redraw_holder(&rows, s.time_ms, (&row_at, &item_rows), &self.items, free)
+                    else {
+                        break;
+                    };
+                    used.extend(strips.iter().map(|k| (holder, *k)));
+                    self.items[holder].redraws.push((text.clone(), s.time_ms));
+                    copies -= 1;
+                }
             }
             // The nearest neighbour above that stands once in the ledger gives the place.
             let anchor = s.up.iter().find_map(|up| {
@@ -191,7 +283,7 @@ impl Ledger {
                 at.next().filter(|_| at.next().is_none())
             });
             // One gap per key across pages, as many as one page showed copies of it.
-            for _ in 0..s.count {
+            for _ in 0..copies {
                 let item = gap_item(&s.block, s.time_ms);
                 match anchor {
                     Some(&j) => gaps.put(Some(places[j]), item),
@@ -207,6 +299,7 @@ impl Ledger {
     /// with the ledger block at their place. Without a unique place they go to the store.
     fn resolve_strip(
         &mut self,
+        k: usize,
         strip: Strip,
         known: &Known,
         gaps: &mut Gaps,
@@ -215,7 +308,8 @@ impl Ledger {
         let sn: Vec<String> = strip.blocks.iter().map(identity).collect();
         let placed = place_of(&sn, &strip.known, known.index);
         let Some(d) = placed else {
-            self.stored_page(&strip.blocks, &strip.known, strip.time_ms);
+            let view = strip.scrollback.then(|| vec![k]);
+            self.stored_page(&strip.blocks, &strip.known, strip.time_ms, view);
             return;
         };
         // The ledger blocks around the place, in order, against the strip's blocks: the blocks of
@@ -413,6 +507,32 @@ impl Gaps {
     }
 }
 
+/// The item that holds the rows of a scroll-back block as one run of whole rows in the same order,
+/// first seen at or before it and `free`: the latest such item, the later one on equal time.
+/// `None` below `REDRAW_MIN_ROWS` rows or when no one item holds that run. Rows are the non-blank
+/// rows on both sides, so a blank row inside the holder does not break a run.
+fn redraw_holder(
+    rows: &[String],
+    time_ms: u64,
+    (row_at, item_rows): (&HashMap<String, Vec<usize>>, &[Vec<String>]),
+    items: &[Item],
+    free: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if rows.len() < REDRAW_MIN_ROWS {
+        return None;
+    }
+    row_at
+        .get(&rows[0])?
+        .iter()
+        .copied()
+        // First seen at or before the block. Equivalent today: `free` needs a window block that
+        // left at or before it, and an item is first seen before it leaves (time_ms <= left_ms
+        // <= time). Kept to guard a later change to `free` or to the times.
+        .filter(|&n| items[n].time_ms <= time_ms && free(n))
+        .filter(|&n| item_rows[n].windows(rows.len()).any(|w| w == rows))
+        .max_by_key(|&n| (items[n].time_ms, n))
+}
+
 fn unknown_block(text: &str) -> Block {
     Block {
         kind: BlockKind::Unknown,
@@ -430,6 +550,7 @@ fn gap_item(block: &Block, time_ms: u64) -> Item {
         frames: u32::MAX,
         versions: 1,
         id: None,
+        redraws: Vec::new(),
         origin: None,
     }
 }

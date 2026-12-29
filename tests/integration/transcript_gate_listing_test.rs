@@ -108,6 +108,12 @@ fn listed<'a>(r: &'a CheckReport, bucket: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// The gap and its turn come from the same window block, the proof of an earlier version.
+fn blocked(mut e: Entry) -> Entry {
+    e.set_block(Some(7));
+    e
+}
+
 #[test]
 fn an_earlier_version_gap_is_listed_at_the_turn_that_took_it() {
     let lines = [
@@ -116,13 +122,13 @@ fn an_earlier_version_gap_is_listed_at_the_turn_that_took_it() {
     ];
     let entries = [
         user(1, 500, "go"),
-        Entry::unclassified(2, 900, "The deploy finished and all"),
-        Entry::turn(
+        blocked(Entry::unclassified(2, 900, "The deploy finished and all")),
+        blocked(Entry::turn(
             3,
             1500,
             TurnRole::Assistant,
             "The deploy finished and all checks are green now.",
-        ),
+        )),
     ];
     let r = check(&entries, &lines);
     assert_eq!(r.earlier_version_gaps, 1, "{:?}", r.problems);
@@ -272,4 +278,30 @@ fn the_gate_diff_prints_two_rows_of_one_key_as_two_lines_each_with_its_own_seq()
         2,
         "{said}"
     );
+}
+
+/// The `(rule, column)` pairs of a table written as a list of string pairs between `start` and the
+/// first `end` after it: Rust `("a", "b")` or Python `('a', 'b')`.
+fn rule_pairs(text: &str, start: &str, end: &str) -> Vec<(String, String)> {
+    let from = text.find(start).unwrap_or_else(|| panic!("no {start:?}"));
+    let block = &text[from + start.len()..];
+    let block = &block[..block.find(end).unwrap_or_else(|| panic!("no end {end:?}"))];
+    let quoted: Vec<&str> = block.split(['"', '\'']).skip(1).step_by(2).collect();
+    quoted
+        .chunks(2)
+        .map(|p| (p[0].to_string(), p[1].to_string()))
+        .collect()
+}
+
+#[test]
+fn the_rule_to_column_table_of_the_check_fields_equals_the_one_of_the_gate_listing() {
+    // The binary names the check fields a row leaves and enters (PLAN P1d after-end half), the
+    // gate counts problem lines into the same columns: one table in two languages, kept equal here.
+    let root = env!("CARGO_MANIFEST_DIR");
+    let rust = std::fs::read_to_string(format!("{root}/src/transcript/claude/check.rs")).unwrap();
+    let python = std::fs::read_to_string(format!("{root}/scripts/gate_listing.py")).unwrap();
+    let ours = rule_pairs(&rust, "const RULES: &[(&str, &str)] = &[", "];");
+    let gate = rule_pairs(&python, "RULES = (", "\n)");
+    assert!(ours.len() >= 15, "{ours:?}");
+    assert_eq!(ours, gate);
 }

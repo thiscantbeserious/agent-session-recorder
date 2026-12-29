@@ -40,6 +40,7 @@ impl Ledger {
                 frames: u32::MAX,
                 versions: 1,
                 id: None,
+                redraws: Vec::new(),
                 origin: None,
             };
             // At its place: after the item it faces, before all items when it lies beyond them.
