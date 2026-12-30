@@ -33,13 +33,13 @@ fn parse_paste_multiple_paths_newline_separated() {
 #[test]
 fn parse_paste_macos_finder_format() {
     // macOS Finder copies paths with single quotes and spaces
-    let paste = "'/Users/simon/Downloads/my session.cast'";
+    let paste = "'/Users/me/Downloads/my session.cast'";
     let paths = parse_paste_paths(paste);
 
     assert_eq!(paths.len(), 1);
     assert_eq!(
         paths[0],
-        PathBuf::from("/Users/simon/Downloads/my session.cast")
+        PathBuf::from("/Users/me/Downloads/my session.cast")
     );
 }
 

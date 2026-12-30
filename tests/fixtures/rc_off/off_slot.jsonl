@@ -1,0 +1,12 @@
+{"seq":0,"time":1.1,"role":"user","text":"tell me a verse"}
+{"seq":1,"time":5.1,"role":"gap","text":"amber kettle hums softly\nbeside the quiet harbour\nwhile gulls circle twice\nand one row more","reason":"unclassified"}
+{"seq":2,"time":5.1,"role":"gap","text":"drowsy fern unfolds","reason":"unclassified"}
+{"seq":3,"time":1.1,"role":"assistant","text":"amber kettle hums softly\nbeside the quiet harbour\nwhile gulls circle twice"}
+{"seq":4,"time":1.1,"role":"assistant","text":"drowsy fern unfolds"}
+{"seq":5,"time":2.1,"role":"user","text":"say a verse"}
+{"seq":6,"time":2.1,"role":"assistant","text":"dusky orchard sways\nas violet clouds drift"}
+{"seq":7,"time":3.1,"role":"user","text":"one more"}
+{"seq":8,"time":3.1,"role":"assistant","text":"dusky orchard sways\nas violet clouds drift"}
+{"seq":9,"time":4.1,"role":"user","text":"fine"}
+{"seq":10,"time":4.1,"role":"assistant","text":"ok"}
+{"seq":11,"time":5.1,"role":"gap","text":"tell me a verse","reason":"unclassified"}

@@ -7,6 +7,7 @@
 //! - ESC M: Reverse Index
 
 use super::super::performer::TerminalPerformer;
+use super::super::types::{Cell, ScreenEvent};
 
 impl TerminalPerformer<'_> {
     /// Handle DECSTBM - Set Top and Bottom Margins (CSI r).
@@ -58,6 +59,83 @@ impl TerminalPerformer<'_> {
             // Above scroll region - just move up if possible
             if *self.cursor_row > 0 {
                 *self.cursor_row -= 1;
+            }
+        }
+    }
+}
+
+impl TerminalPerformer<'_> {
+    /// Raise an event when a sink is registered.
+    pub(crate) fn emit(&mut self, event: ScreenEvent) {
+        if let Some(sink) = self.event_sink.as_mut() {
+            sink(event);
+        }
+    }
+
+    /// Scroll the scroll region up by n lines.
+    /// Removes lines from scroll_top and adds empty lines at scroll_bottom.
+    pub(crate) fn scroll_up_region(&mut self, n: usize) {
+        for _ in 0..n {
+            if self.scroll_top < self.height && self.scroll_bottom < self.height {
+                // Remove the line at scroll_top
+                let line = self.buffer.remove(self.scroll_top);
+
+                let (top, bottom) = (self.scroll_top, self.scroll_bottom);
+                self.emit(ScreenEvent::Scrolled {
+                    row: line,
+                    top,
+                    bottom,
+                });
+
+                // Insert a new blank line at scroll_bottom
+                self.buffer
+                    .insert(self.scroll_bottom, vec![Cell::default(); self.width]);
+            }
+        }
+    }
+
+    /// Scroll the scroll region down by n lines.
+    /// Removes lines from scroll_bottom and adds empty lines at scroll_top.
+    pub(crate) fn scroll_down_region(&mut self, n: usize) {
+        for _ in 0..n {
+            if self.scroll_top < self.height && self.scroll_bottom < self.height {
+                // Remove the line at scroll_bottom
+                self.buffer.remove(self.scroll_bottom);
+                // Insert a new blank line at scroll_top
+                self.buffer
+                    .insert(self.scroll_top, vec![Cell::default(); self.width]);
+            }
+        }
+    }
+
+    /// Delete n lines at cursor, scrolling up within scroll region.
+    pub(crate) fn delete_lines(&mut self, n: usize) {
+        // Only operates if cursor is within scroll region
+        if *self.cursor_row >= self.scroll_top && *self.cursor_row <= self.scroll_bottom {
+            for _ in 0..n {
+                if *self.cursor_row <= self.scroll_bottom {
+                    // Remove the line at cursor position
+                    self.buffer.remove(*self.cursor_row);
+                    // Insert a new blank line at scroll_bottom
+                    self.buffer
+                        .insert(self.scroll_bottom, vec![Cell::default(); self.width]);
+                }
+            }
+        }
+    }
+
+    /// Insert n blank lines at cursor, scrolling down within scroll region.
+    pub(crate) fn insert_lines(&mut self, n: usize) {
+        // Only operates if cursor is within scroll region
+        if *self.cursor_row >= self.scroll_top && *self.cursor_row <= self.scroll_bottom {
+            for _ in 0..n {
+                if *self.cursor_row <= self.scroll_bottom {
+                    // Remove the line at scroll_bottom
+                    self.buffer.remove(self.scroll_bottom);
+                    // Insert a new blank line at cursor position
+                    self.buffer
+                        .insert(*self.cursor_row, vec![Cell::default(); self.width]);
+                }
             }
         }
     }

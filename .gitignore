@@ -30,3 +30,6 @@ agents/settings.local.json
 .wiki/
 .archive/
 /wiki/
+
+# Python bytecode of the scripts
+scripts/__pycache__/
