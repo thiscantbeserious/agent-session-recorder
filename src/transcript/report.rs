@@ -3,6 +3,32 @@
 use super::{Counts, DropLog, RowAccount, ScrollbackDrop, Unshown};
 use std::collections::BTreeMap;
 
+/// A strip block: cast event, first row, fate, known by id.
+pub type RcBlockRow = (u64, u64, &'static str, bool);
+/// A scroll-back redraw: strip time, text digest, the strip blocks it stands for.
+pub type RcRedrawRow = (u64, String, Vec<(u64, u64)>);
+
+/// A strip block known by window block id (ADR 69): the strip's time (the time its gap would
+/// have had), the id, its non-blank rows, whether the strip had a place among the ledger blocks or
+/// went to the store, whether it was a scroll-back view, and the seq of the entry of that id that
+/// holds its rows whole (`None` when none does: then it stays a gap, `rc_holder_missing`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RcRecord {
+    pub time_ms: u64,
+    pub id: u64,
+    pub rows: usize,
+    pub placed: bool,
+    pub scrollback: bool,
+    pub holder_seq: Option<u64>,
+    /// The sha256 of the block text with whitespace collapsed, hex: the gate measure finds the gap
+    /// the record stands for by it, no text leaves the converter.
+    pub text_sha: String,
+    /// The strip's cast event index and the block's first row in the strip: with the id they name
+    /// the base gap the record stands for (decision 48, never by text).
+    pub event: u64,
+    pub first_row: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Report {
     /// Rows that scrolled off the whole screen and went to the parser.
@@ -51,6 +77,14 @@ pub struct Report {
     pub fate_places: Vec<Option<(String, usize)>>,
     /// Every block copy that left the output as a scroll-back redraw (decision 63).
     pub scrollback_redraw: Vec<ScrollbackDrop>,
+    /// Strip blocks known by window block id (ADR 69): `rc_known` and every refusal by name.
+    pub rc: BTreeMap<&'static str, u64>,
+    /// Every strip block known by window block id, with the entry that holds it.
+    pub rc_known: Vec<RcRecord>,
+    /// Every strip block by identity with its fate, and every scroll-back redraw with the strip
+    /// blocks it stands for (event, first row), for the gate measure.
+    pub rc_blocks: Vec<RcBlockRow>,
+    pub rc_redraws: Vec<RcRedrawRow>,
     /// Rows erased in place less than 500 ms after they were set, so not kept (ADR 6.6.1).
     pub erased_unsettled: u64,
     /// Settled conversation rows overwritten with other text that shows nowhere else, not kept.

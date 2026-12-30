@@ -154,6 +154,9 @@ mod transcript_overlay_kinds_test;
 #[path = "integration/transcript_overlay_known_test.rs"]
 mod transcript_overlay_known_test;
 
+#[path = "integration/transcript_canvas_known_test.rs"]
+mod transcript_canvas_known_test;
+
 #[path = "integration/transcript_overlay_cover_test.rs"]
 mod transcript_overlay_cover_test;
 #[path = "integration/transcript_overlay_drop_test.rs"]

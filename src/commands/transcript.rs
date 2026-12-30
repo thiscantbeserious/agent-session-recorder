@@ -171,6 +171,16 @@ fn run(
             ));
         }
     }
+    let rc_records = std::env::var_os("AGR_RC_RECORDS").map(std::path::PathBuf::from);
+    if let Some(path) = &rc_records {
+        guard_coverage(path, &input, output, check, unshown, "rc records")?;
+        if [coverage.as_deref(), drops.as_deref()].contains(&Some(path.as_path())) {
+            return Err(format!(
+                "refusing to write the rc records over another dump {}",
+                path.display()
+            ));
+        }
+    }
     // The entries file sits next to the coverage file, under the same guards on its own path.
     let entries = coverage.as_deref().map(entries_path);
     for (path, what) in [
@@ -206,6 +216,9 @@ fn run(
     if let Some(path) = &drops {
         write_drops(&converted.report, path)?;
     }
+    if let Some(path) = &rc_records {
+        write_rc_records(&converted.report, path)?;
+    }
     if let Some(message) = &converted.no_turns {
         // The gaps are written above, the recording still holds no turn.
         return Err(message.clone());
@@ -238,7 +251,7 @@ fn sibling(coverage: &Path, suffix: &str) -> std::path::PathBuf {
 fn write_entries(entries: &[agr::transcript::Entry], path: &Path) -> Result<(), String> {
     let mut out = String::new();
     for e in entries {
-        let line = serde_json::json!({"entry": e.seq(), "role": e.role(), "time": e.time_ms() as f64 / 1000.0, "running": e.is_running_version(), "block": e.block()});
+        let line = serde_json::json!({"entry": e.seq(), "role": e.role(), "time": e.time_ms() as f64 / 1000.0, "running": e.is_running_version(), "block": e.block(), "strips": e.strips()});
         out.push_str(&format!("{line}\n"));
     }
     std::fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
@@ -298,6 +311,27 @@ fn write_drops(report: &agr::transcript::Report, path: &Path) -> Result<(), Stri
         let line = serde_json::json!({"kind": "scrollback-redraw", "text": d.text, "time": d.time_ms, "seq": d.seq, "holder_seq": d.holder_seq});
         out.push_str(&format!("{line}\n"));
     }
+    std::fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// The strip blocks known by window block id (ADR 69), one JSON line each, then the counts by
+/// name, ids, times, seqs and text digests only. Opt-in by `AGR_RC_RECORDS`, for the gate measure.
+fn write_rc_records(report: &agr::transcript::Report, path: &Path) -> Result<(), String> {
+    let mut out = String::new();
+    for r in &report.rc_known {
+        let line = serde_json::json!({"kind": "rc-known", "time": r.time_ms, "id": r.id, "rows": r.rows, "placed": r.placed, "scrollback": r.scrollback, "holder_seq": r.holder_seq, "text_sha": r.text_sha, "event": r.event, "first_row": r.first_row});
+        out.push_str(&format!("{line}\n"));
+    }
+    for (event, first_row, fate, by_id) in &report.rc_blocks {
+        let line = serde_json::json!({"kind": "rc-block", "event": event, "first_row": first_row, "fate": fate, "by_id": by_id});
+        out.push_str(&format!("{line}\n"));
+    }
+    for (time, sha, strips) in &report.rc_redraws {
+        let line = serde_json::json!({"kind": "rc-redraw", "time": time, "text_sha": sha, "strips": strips});
+        out.push_str(&format!("{line}\n"));
+    }
+    let line = serde_json::json!({"kind": "rc-counts", "counts": report.rc});
+    out.push_str(&format!("{line}\n"));
     std::fs::write(path, out).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 

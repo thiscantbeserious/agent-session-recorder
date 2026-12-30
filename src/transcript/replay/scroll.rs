@@ -24,6 +24,8 @@ pub(super) struct Strip {
     /// Per row: it is the placed page's own row, unchanged.
     pub known: Vec<bool>,
     pub time_ms: u64,
+    /// The cast event index of the strip's first overlay frame.
+    pub event: u64,
     /// The rows the strip did not keep, with their drop rule (ADR 7.3): `strip-overwritten` for a
     /// strip row a later row took the place of, `strip-held` for a new row whose words the strip
     /// row already holds.
@@ -58,6 +60,7 @@ pub(super) struct Scroll {
     cells: BTreeMap<i64, Cell>,
     frames: usize,
     time_ms: u64,
+    event: u64,
     /// The rows `lay` did not keep since the strip started, see `Strip::dropped`.
     dropped: Vec<(&'static str, Row)>,
     /// The strip so far holds only pill frames, and whether the frame before was one.
@@ -85,6 +88,7 @@ impl Scroll {
         rows: &[Row],
         cover: &[Cover],
         time_ms: u64,
+        event: u64,
         restore: Restore,
         pill: bool,
     ) -> Option<Strip> {
@@ -118,6 +122,7 @@ impl Scroll {
             self.cells = old;
             self.offset = base_offset;
             self.time_ms = time_ms;
+            self.event = event;
             self.lay_base(false);
             self.offset = base_offset - k;
             self.lay(&rows, cover);
@@ -131,12 +136,14 @@ impl Scroll {
             self.prev_cover = Vec::new();
             self.offset = 0;
             self.time_ms = time_ms;
+            self.event = event;
             self.lay(&rows, cover);
             return flushed;
         };
         if self.frames == 0 {
             // The first frame lies over the placed page: its rows are the ledger's own.
             self.time_ms = time_ms;
+            self.event = event;
             self.lay_base(true);
         }
         self.offset = offset;
@@ -218,6 +225,7 @@ impl Scroll {
             rows: cells.values().map(|c| c.row.clone()).collect(),
             known: cells.values().map(|c| c.known).collect(),
             time_ms: self.time_ms,
+            event: self.event,
             dropped: std::mem::take(&mut self.dropped),
             pill_only: self.pill_only.take().unwrap_or(false),
         })

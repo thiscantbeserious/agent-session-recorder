@@ -344,6 +344,7 @@ impl Ledger {
             id: Some(live.id),
             redraws: Vec::new(),
             origin: None,
+            strips: Vec::new(),
         });
         // The call is certain, but its end was never seen: a cut gap follows the turn (decision
         // 43). A tool still running on the last screen has nothing cut, the recording ended.
@@ -379,6 +380,7 @@ impl Ledger {
             id: None,
             redraws: Vec::new(),
             origin: None,
+            strips: Vec::new(),
         });
     }
 

@@ -461,6 +461,7 @@ impl Ledger {
             id: Some(before.id),
             redraws: Vec::new(),
             origin: None,
+            strips: Vec::new(),
         });
         // Its end was never seen (decision 43).
         if running {

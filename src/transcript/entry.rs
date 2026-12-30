@@ -96,6 +96,10 @@ pub struct Entry {
     /// The window block it came from (ledger `Live.id`), set in the ledger finish. Never written.
     #[serde(skip)]
     block: Option<u64>,
+    /// The strip blocks an overlay gap stands for (cast event index, first row), for the gate
+    /// measure. Never written to the turns.
+    #[serde(skip)]
+    strips: Vec<(u64, u64)>,
 }
 
 fn as_seconds<S: Serializer>(ms: &u64, s: S) -> Result<S::Ok, S::Error> {
@@ -116,6 +120,7 @@ impl Entry {
             position_only: false,
             running_version: false,
             block: None,
+            strips: Vec::new(),
         }
     }
 
@@ -126,6 +131,14 @@ impl Entry {
 
     pub fn set_block(&mut self, id: Option<u64>) {
         self.block = id;
+    }
+
+    pub fn strips(&self) -> &[(u64, u64)] {
+        &self.strips
+    }
+
+    pub fn set_strips(&mut self, strips: &[(u64, u64)]) {
+        self.strips = strips.to_vec();
     }
 
     pub fn turn(seq: u64, time_ms: u64, role: TurnRole, text: &str) -> Self {

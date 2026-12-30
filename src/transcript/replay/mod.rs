@@ -3,6 +3,7 @@
 //! Outside the alternate screen the rows that scroll off are inline rows, inside it the screen
 //! at each complete frame is a page. The replay holds no agent knowledge, the `Agent` does.
 
+mod canvas;
 mod flush;
 mod inline;
 mod page;
@@ -19,6 +20,11 @@ struct Replay<'a> {
     buf: TerminalBuffer,
     in_alt: bool,
     now_ms: u64,
+    /// The index of the cast event being replayed (a strip names it, ADR 69).
+    event_idx: u64,
+    /// `AGR_RC_OFF` is set: no strip block is known by its window block id (ADR 69), the output is
+    /// the one before RC. For the gate measure, which needs the gaps RC removes.
+    rc_off: bool,
     ledger: Ledger,
     report: Report,
     inline: Inline,
@@ -39,6 +45,8 @@ struct Replay<'a> {
     repainting: Option<Vec<(super::Row, u64)>>,
     /// A `Resuming conversation…` row was on screen and the burst it opened is not closed yet.
     loading_seen: bool,
+    /// The row canvas of placed pages, window block ids per row (ADR 69).
+    canvas: canvas::Canvas,
 }
 
 /// The entries of the recording and the totals, which are checked to close in every build.
@@ -52,6 +60,8 @@ pub(super) fn run(file: &AsciicastFile, agent: &dyn Agent) -> Result<(Vec<Entry>
         buf,
         in_alt: false,
         now_ms: 0,
+        event_idx: 0,
+        rc_off: std::env::var_os("AGR_RC_OFF").is_some_and(|v| !v.is_empty()),
         ledger: Ledger::settling(2),
         report: Report::default(),
         prev_page: None,
@@ -61,6 +71,7 @@ pub(super) fn run(file: &AsciicastFile, agent: &dyn Agent) -> Result<(Vec<Entry>
         palette: false,
         repainting: None,
         loading_seen: false,
+        canvas: canvas::Canvas::new(cols as usize),
     };
     replay.report.widths.push(cols as usize);
     if agent.resumes_at_start(file.header.command.as_deref().unwrap_or("")) {
@@ -68,6 +79,7 @@ pub(super) fn run(file: &AsciicastFile, agent: &dyn Agent) -> Result<(Vec<Entry>
     }
     for (i, event) in file.events.iter().enumerate() {
         replay.now_ms += ms_from_secs(event.time);
+        replay.event_idx = i as u64;
         replay.event(event, file.events.get(i + 1))?;
     }
     replay.finish()
@@ -99,6 +111,7 @@ impl Replay<'_> {
         if event.is_resize() {
             if let Some((c, r)) = event.parse_resize() {
                 self.buf.resize(c as usize, r as usize);
+                self.canvas.resize(c as usize);
                 if !self.report.widths.contains(&(c as usize)) {
                     self.report.widths.push(c as usize);
                 }
@@ -209,6 +222,7 @@ impl Replay<'_> {
         self.ledger.strip_took_last();
         self.flush(true)?;
         self.ledger.close()?;
+        let rc = self.ledger.rc_take();
         self.report.ledger = *self.ledger.counts();
         for text in self.ledger.silent_exits() {
             let head: String = text.chars().take(80).collect();
@@ -227,8 +241,21 @@ impl Replay<'_> {
         self.report.drop_log = done.drop_log;
         self.report.lossy_unshown = Ledger::lossy_unshown(&done.unshown);
         self.report.unshown_texts = done.unshown;
+        let mut entries = done.entries;
+        self.report.rc = std::mem::take(&mut self.canvas.counts);
+        self.report.rc_known = rc_holders(&rc, &mut entries, &mut self.report.rc);
+        self.report.rc_blocks = rc
+            .blocks
+            .iter()
+            .map(|b| (b.event, b.first_row, b.fate, b.by_id))
+            .collect();
+        self.report.rc_redraws = rc
+            .redraws
+            .iter()
+            .map(|(t, text, strips)| (*t, text_sha(text), strips.clone()))
+            .collect();
         self.report.check()?;
-        let (entries, versioned) = (done.entries, done.versions);
+        let versioned = done.versions;
         self.report.dropped = done.dropped;
         self.report.fated = done.fated;
         self.report.fate_holders = done.fate_holders;
@@ -248,4 +275,55 @@ impl Replay<'_> {
         self.report.end_rows += n as u64;
         self.inline.pending.extend(screen.into_iter().take(n));
     }
+}
+
+/// ADR 69: each strip block known by id names the entry of its window block id that holds its rows
+/// whole. When none does (`rc_holder_missing`) the block is written as a gap at the end, so no
+/// text is lost; by RC-PLAN 2.5 every holder is an item `finish_all` writes, so this stays at 0.
+fn rc_holders(
+    rc: &crate::transcript::ledger::RcLog,
+    entries: &mut Vec<Entry>,
+    counts: &mut std::collections::BTreeMap<&'static str, u64>,
+) -> Vec<super::RcRecord> {
+    use crate::transcript::ledger::{holds_run, text_rows};
+    for (k, v) in &rc.counts {
+        *counts.entry(k).or_default() += v;
+    }
+    let mut out = Vec::new();
+    for k in &rc.known {
+        let holder = entries
+            .iter()
+            .find(|e| {
+                e.block() == Some(k.id)
+                    && e.text().is_some_and(|t| holds_run(&text_rows(t), &k.rows))
+            })
+            .map(Entry::seq);
+        if holder.is_none() {
+            *counts.entry("rc_holder_missing").or_default() += 1;
+            entries.push(Entry::unclassified(
+                entries.len() as u64,
+                k.time_ms,
+                &k.text,
+            ));
+        }
+        out.push(super::RcRecord {
+            time_ms: k.time_ms,
+            id: k.id,
+            rows: k.rows.len(),
+            placed: k.placed,
+            scrollback: k.scrollback,
+            holder_seq: holder,
+            text_sha: text_sha(&k.text),
+            event: k.event,
+            first_row: k.first_row,
+        });
+    }
+    out
+}
+
+/// The sha256 of a text with whitespace collapsed, hex.
+fn text_sha(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{:x}", Sha256::digest(text.as_bytes()))
 }

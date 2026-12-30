@@ -2,7 +2,7 @@
 
 use super::scroll::Cover;
 use super::Replay;
-use crate::transcript::{Page, Row, RowAccount};
+use crate::transcript::{Block, BlockKind, Page, Row, RowAccount, ToolState};
 
 impl Replay<'_> {
     /// A turn starts: the input box held text and is empty now, and the working indicator
@@ -87,7 +87,10 @@ impl Replay<'_> {
                 let (drawn, cover) = self.drawn(self.agent.end_rows(&rows));
                 let agent = self.agent;
                 let restore = |now: &mut [Row], before: &[Row]| agent.restore_blinked(now, before);
-                if let Some(strip) = self.scroll.add(&drawn, &cover, self.now_ms, &restore, true) {
+                if let Some(strip) =
+                    self.scroll
+                        .add(&drawn, &cover, self.now_ms, self.event_idx, &restore, true)
+                {
                     self.give_strip(strip)?;
                 }
                 self.ledger.finish_running_from(&parsed.blocks);
@@ -108,7 +111,7 @@ impl Replay<'_> {
                 self.report.tally(&parsed.rows);
                 self.report.blocks_fed += parsed.blocks.len() as u64;
                 let forms = self.drawn_blocks(&rows[..conversation_rows], &parsed);
-                let (held, fed): (Vec<_>, Vec<_>) = parsed
+                let resolved: Vec<(Block, _)> = parsed
                     .blocks
                     .iter()
                     .cloned()
@@ -117,14 +120,54 @@ impl Replay<'_> {
                         self.resolve_grey(&mut b);
                         (b, f)
                     })
-                    .partition(|(b, _)| b.repeat.is_some());
+                    .collect();
+                // Which page blocks went to the window, read after `resolve_grey` (ADR 69).
+                let fed: Vec<usize> = (0..resolved.len())
+                    .filter(|&n| resolved[n].0.repeat.is_none())
+                    .collect();
+                let (held, fed_pairs): (Vec<_>, Vec<_>) =
+                    resolved.into_iter().partition(|(b, _)| b.repeat.is_some());
                 let held: Vec<_> = held.into_iter().map(|(b, _)| b).collect();
-                let (blocks, drawn): (Vec<_>, Vec<_>) = fed.into_iter().unzip();
+                let (blocks, drawn): (Vec<_>, Vec<_>) = fed_pairs.into_iter().unzip();
                 held.iter().for_each(|b| self.ledger.hold(b, self.now_ms));
                 let agent = self.agent;
                 let placed = self
                     .ledger
                     .align_drawn(&blocks, &drawn, self.now_ms, &|text| agent.call_key(text))?;
+                if placed {
+                    // The row canvas takes the placed page with the window block id per row.
+                    let wild = |r: &Row| agent.hidden_row(r) || agent.drawn_over(r).is_some();
+                    let mut row_ids = vec![None; parsed.rows.len()];
+                    // Rows of a running block or a chrome block are not final (ADR 69.5).
+                    let open: Vec<bool> = parsed
+                        .blocks
+                        .iter()
+                        .map(|b| {
+                            b.kind == BlockKind::Tool(ToolState::Running)
+                                || agent.chrome_rule(&b.text).is_some()
+                        })
+                        .collect();
+                    let running: Vec<bool> = parsed
+                        .rows
+                        .iter()
+                        .map(|a| match a {
+                            RowAccount::InBlock(b) | RowAccount::InGap(b) => open[*b],
+                            _ => false,
+                        })
+                        .collect();
+                    if let Some(ids) = self.ledger.window_ids(&blocks) {
+                        let mut by_block = vec![None; parsed.blocks.len()];
+                        for (p, &n) in fed.iter().enumerate() {
+                            by_block[n] = ids.get(p).copied().flatten();
+                        }
+                        for (r, a) in parsed.rows.iter().enumerate() {
+                            if let RowAccount::InBlock(b) | RowAccount::InGap(b) = a {
+                                row_ids[r] = by_block.get(*b).copied().flatten();
+                            }
+                        }
+                    }
+                    self.canvas.live(&conversation, &row_ids, &running, &wild);
+                }
                 if placed {
                     self.flush_strip()?;
                     let (drawn, cover) = self.drawn(&conversation);
@@ -177,7 +220,7 @@ impl Replay<'_> {
         let restore = |now: &mut [Row], before: &[Row]| agent.restore_blinked(now, before);
         match self
             .scroll
-            .add(&drawn, &cover, self.now_ms, &restore, false)
+            .add(&drawn, &cover, self.now_ms, self.event_idx, &restore, false)
         {
             Some(strip) => self.give_strip(strip),
             None => Ok(()),
@@ -218,12 +261,43 @@ impl Replay<'_> {
         for (k, s) in known.iter_mut().zip(&seen) {
             *k &= *s;
         }
+        // ADR 69: per block not known by the page, the one window block id its rows carry at the
+        // strip's place on the canvas. The ledger decides by the item of that id.
+        let agent = self.agent;
+        let wild = |r: &Row| agent.hidden_row(r) || agent.drawn_over(r).is_some();
+        let block_of: Vec<Option<usize>> = parsed
+            .rows
+            .iter()
+            .map(|a| match a {
+                RowAccount::InBlock(b) | RowAccount::InGap(b) => Some(*b),
+                _ => None,
+            })
+            .collect();
+        let try_block: Vec<bool> = known.iter().map(|k| !k).collect();
+        let ids = if self.rc_off {
+            vec![None; try_block.len()]
+        } else {
+            self.canvas
+                .rc_ids(&strip.rows, &block_of, &try_block, &wild)
+        };
         if strip.pill_only {
             self.ledger
                 .scrolled_back(&parsed.blocks, &known, strip.time_ms);
         } else {
             self.ledger.scrolled(&parsed.blocks, &known, strip.time_ms);
         }
+        // The index of each block's first non-blank row in the strip: with the strip's cast
+        // event it names the block for the gate measure.
+        let mut first_rows: Vec<Option<u64>> = vec![None; parsed.blocks.len()];
+        for (i, b) in block_of.iter().enumerate() {
+            if let Some(b) = *b {
+                if first_rows[b].is_none() && !strip.rows[i].text.trim().is_empty() {
+                    first_rows[b] = Some(i as u64);
+                }
+            }
+        }
+        self.ledger.strip_ids(ids);
+        self.ledger.strip_origin(strip.event, first_rows);
         for (rule, row) in &strip.dropped {
             self.ledger.drop_strip_row(rule, &row.text);
         }

@@ -15,6 +15,8 @@ mod window;
 use super::{same_row, Block, BlockKind, Entry, PlainGap, Repeat, RowAt, ToolState, TurnRole};
 pub(crate) use matching::screen_row_identity;
 use matching::{collapse, equal, without_counter, Cand, Key};
+pub use overlay::RcLog;
+pub(crate) use overlay::{holds_run, text_rows};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone)]
@@ -57,6 +59,9 @@ struct Item {
     /// only where the entries get their block, never by `holder_of`: the turn of the same
     /// `Live.id` stays the holder by identity, not by push order.
     origin: Option<u64>,
+    /// The strip blocks a gap of the overlay stands for, each as the strip's cast event index and
+    /// the block's first row in the strip. Listed for the gate measure, never written to the turns.
+    strips: Vec<(u64, u64)>,
 }
 
 /// A replaced block whose fate is settled at the end.
@@ -376,6 +381,8 @@ pub struct Ledger {
     overlay: Vec<overlay::Seen>,
     /// Chains of overlay frames, resolved at the end.
     strips: Vec<overlay::Strip>,
+    /// Id-known counts and records (ADR 69).
+    rc: overlay::RcLog,
     overlay_keys: HashMap<overlay::StoreKey, usize>,
     /// Pages the window placed so far: the episode of a dialog page, a dialog seen again after a
     /// placed page is another dialog (ADR 58.9).
@@ -449,6 +456,7 @@ impl Ledger {
             covered: Vec::new(),
             overlay: Vec::new(),
             strips: Vec::new(),
+            rc: overlay::RcLog::default(),
             overlay_keys: HashMap::new(),
             placed_pages: 0,
             fresh: Vec::new(),
@@ -722,6 +730,7 @@ impl Ledger {
                         id: None,
                         redraws: Vec::new(),
                         origin: None,
+                        strips: Vec::new(),
                     },
                 ));
             }
@@ -791,6 +800,7 @@ impl Ledger {
             id: None,
             redraws: Vec::new(),
             origin: None,
+            strips: Vec::new(),
         });
         self.fresh.push((cand.block.clone(), time_ms));
         self.counts.new += 1;
@@ -1087,9 +1097,10 @@ impl Ledger {
         // Every entry an item made names its window block (R.10.1).
         for (index, item) in self.items.iter().enumerate() {
             let end = bounds.get(index + 1).map_or(items_end, |b| b.0);
-            out[bounds[index].1..end]
-                .iter_mut()
-                .for_each(|e| e.set_block(item.id.or(item.origin)));
+            out[bounds[index].1..end].iter_mut().for_each(|e| {
+                e.set_block(item.id.or(item.origin));
+                e.set_strips(&item.strips);
+            });
         }
         settle(&mut out, None);
         let mut fate_places: Vec<Option<(String, usize)>> = vec![None; fated.len()];
@@ -1353,6 +1364,7 @@ impl Ledger {
                     id: None,
                     redraws: Vec::new(),
                     origin: None,
+                    strips: Vec::new(),
                 },
             );
         }
@@ -1427,6 +1439,7 @@ impl Ledger {
                     id: None,
                     redraws: Vec::new(),
                     origin: None,
+                    strips: Vec::new(),
                 });
             }
         }

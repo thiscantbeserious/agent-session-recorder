@@ -14,11 +14,12 @@ pub use block::{Block, BlockKind, Parsed, Repeat, Row, RowAccount, ToolState};
 pub use check_report::{CheckReport, LineIds};
 pub use entry::{ms_from_secs, write_jsonl, Entry, GapReason, PlainGap, Role, TurnRole};
 pub use ledger::{
-    CallCount, CallKey, ChromeRule, Counts, DropLog, Finished, Ledger, ScrollbackDrop, Unshown,
+    CallCount, CallKey, ChromeRule, Counts, DropLog, Finished, Ledger, RcLog, ScrollbackDrop,
+    Unshown,
 };
 
 pub use agent::{Agent, NextEvent, Page};
-pub use report::Report;
+pub use report::{RcRecord, Report};
 pub use same_row::{same_row, RowAt};
 
 use anyhow::{bail, Context, Result};
