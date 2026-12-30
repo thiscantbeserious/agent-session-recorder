@@ -11,6 +11,9 @@ pub(super) struct Key {
     /// What names the call of a running tool, for the finished form that replaces it (the
     /// agent says, `CallKey`). Empty for every other block.
     pub calls: Vec<String>,
+    /// The rule of the agent's chrome table when every row of the block was itself drawn as a
+    /// table form on this page (by row, never by text). The output leaves such a block out.
+    pub drawn: Option<&'static str>,
 }
 
 impl Key {
@@ -24,6 +27,7 @@ impl Key {
         };
         Self {
             calls: Vec::new(),
+            drawn: None,
             head: first
                 .map(|head| match block.kind {
                     BlockKind::Tool(_) => without_counter(&head),

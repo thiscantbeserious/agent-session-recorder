@@ -272,6 +272,9 @@ pub struct Finished {
     pub fate_holders: Vec<Option<u64>>,
     /// Per `fated` row, the sibling gap that holds it: its note and the seq of its output entry.
     pub fate_siblings: Vec<Option<(u64, u64)>>,
+    /// Per `fated` row of a chrome form, the window block id and the row position in the block,
+    /// `None` for every other fate (report only).
+    pub fate_places: Vec<Option<(String, usize)>>,
     /// Rows with text that were not kept, per named rule, every time they were dropped, with the
     /// covered cut blocks (`cut-entry-cover`).
     pub lossy_rows: BTreeMap<&'static str, u64>,
@@ -357,6 +360,8 @@ pub struct Ledger {
     held: HashSet<String>,
     /// The last page was scrolled up and placed by its run above the window: it proves no label.
     scrolled_page: bool,
+    /// The chrome rule per block of the page being aligned, see `align_drawn`.
+    drawn: Vec<Option<&'static str>>,
     /// The last scrolled-up page: collapsed texts of its blocks, the item count and the window top's
     /// collapsed text after its gaps went in. Proof the next equal page is the same frame chain.
     last_scrolled: Option<(Vec<String>, usize, Option<String>)>,
@@ -438,6 +443,7 @@ impl Ledger {
             held: HashSet::new(),
             skipped_last: None,
             scrolled_page: false,
+            drawn: Vec::new(),
             last_scrolled: None,
             keyed: false,
             covered: Vec::new(),
@@ -861,6 +867,9 @@ impl Ledger {
         let mut versions = Vec::new();
         let mut dropped: BTreeMap<String, u64> = BTreeMap::new();
         let mut fated: Vec<(String, u64, String)> = Vec::new();
+        // The rules of the blocks the output leaves out.
+        let mut chrome_items: Vec<&'static str> = Vec::new();
+        let mut chrome_rows: Vec<(String, u64, String, String, usize)> = Vec::new();
         // Per fated row the `kept` index of its holder, resolved to an entry seq at the end.
         let mut fate_kept: Vec<Option<usize>> = Vec::new();
         let mut fate_siblings: Vec<Option<u64>> = Vec::new();
@@ -1024,6 +1033,26 @@ impl Ledger {
                     continue;
                 }
             }
+            // A block whose every row was drawn as a table form (by row, `Key::drawn`) was aligned on
+            // like any other, it leaves the output, each row counted by its rule.
+            if let Body::Block { block, key } = &item.body {
+                if let (BlockKind::Unknown, Some(rule)) = (block.kind, key.drawn) {
+                    let id = item.id.map_or(String::from("-"), |i| i.to_string());
+                    let rows = block.text.lines().filter(|l| !l.trim().is_empty());
+                    for (pos, row) in rows.enumerate() {
+                        chrome_items.push(rule);
+                        // The listing names the form, the window block and the row position.
+                        chrome_rows.push((
+                            format!("chrome:{rule}"),
+                            item.time_ms,
+                            row.to_string(),
+                            id.clone(),
+                            pos,
+                        ));
+                    }
+                    continue;
+                }
+            }
             let cut_text = match &item.body {
                 Body::Block { block, .. } if block.kind == BlockKind::Cut => Some(&block.text),
                 Body::Gap(Gap::Cut(text)) => Some(text),
@@ -1063,6 +1092,16 @@ impl Ledger {
                 .for_each(|e| e.set_block(item.id.or(item.origin)));
         }
         settle(&mut out, None);
+        let mut fate_places: Vec<Option<(String, usize)>> = vec![None; fated.len()];
+        for (fate, time, text, id, pos) in chrome_rows {
+            fated.push((fate, time, text));
+            fate_places.push(Some((id, pos)));
+            fate_kept.push(None);
+            fate_siblings.push(None);
+        }
+        for rule in chrome_items {
+            *dropped.entry(format!("chrome:{rule}")).or_default() += 1;
+        }
         // `kept` runs over the block items that are not cut, in item order.
         let kept_item: Vec<usize> = self
             .items
@@ -1127,6 +1166,7 @@ impl Ledger {
             drop_log,
             fated,
             fate_holders,
+            fate_places,
             fate_siblings: fate_siblings
                 .into_iter()
                 .map(|n| n.and_then(|n| note_gap.get(&n).map(|seq| (n, *seq))))

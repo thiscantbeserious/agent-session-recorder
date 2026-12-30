@@ -43,6 +43,13 @@ pub trait Agent: Sync {
     /// of it.
     fn chrome_rule(&self, text: &str) -> Option<&'static str>;
 
+    /// Per row of a screen the rule of the agent's chrome table when the row itself is drawn as a
+    /// table form (style, place and exact text measured), `None` for every other row. Rows count
+    /// by position, never by text.
+    fn drawn_forms(&self, _rows: &[super::Row]) -> Vec<Option<&'static str>> {
+        Vec::new()
+    }
+
     /// The text that names the call a progress row belongs to (`⎿ $ cmd` of a running shell
     /// call), so a kept block that holds it supersedes the row.
     fn call_key(&self, text: &str) -> Vec<String>;

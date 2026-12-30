@@ -55,6 +55,21 @@ impl Ledger {
         self.align_with(page, time_ms, Some(calls))
     }
 
+    /// The same with the rule of the chrome table per block of the page, `None` for a block that
+    /// is not made of table rows only. The rule goes with the block's key to the output.
+    pub fn align_drawn(
+        &mut self,
+        page: &[Block],
+        drawn: &[Option<&'static str>],
+        time_ms: u64,
+        calls: super::CallKey,
+    ) -> Result<bool, String> {
+        self.drawn = drawn.to_vec();
+        let placed = self.align_with(page, time_ms, Some(calls));
+        self.drawn.clear();
+        placed
+    }
+
     /// The replay's scroll strip took the last unplaced page: its blocks are resolved there, the
     /// ledger leaves no gaps of its own for them at the end.
     pub fn strip_took_last(&mut self) {
@@ -94,10 +109,16 @@ impl Ledger {
             Some(top) if top.kind == BlockKind::Cut => (Some(top), &page[1..]),
             _ => (None, page),
         };
-        let cands: Vec<Cand> = match calls {
+        let mut cands: Vec<Cand> = match calls {
             Some(calls) => rest.iter().map(|b| Cand::keyed(b, calls)).collect(),
             None => rest.iter().map(Cand::new).collect(),
         };
+        let skip = page.len() - rest.len();
+        for (i, c) in cands.iter_mut().enumerate() {
+            if c.block.kind == BlockKind::Unknown {
+                c.key.drawn = self.drawn.get(skip + i).copied().flatten();
+            }
+        }
         let labels: Vec<(String, String)> = cands
             .windows(2)
             .filter_map(|w| {

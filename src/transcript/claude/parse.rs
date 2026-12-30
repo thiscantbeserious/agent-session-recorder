@@ -6,10 +6,11 @@
 //! Every input row gets a `RowAccount`, `check_accounting` proves none is missing.
 
 use super::account::check_accounting;
+use super::chrome_table::parse_form;
 use super::markers::{
     classify, dialog_rows, is_dialog_row, is_grey_256, is_grey_summary_row, is_prompt_bg,
-    is_sticky_prompt, is_tool_group, Class, AGENTS_STOPPED, BANNER, BLANK, CTRL_B_HINT, DOT,
-    FOOTER, HOOK_TIMEOUT_NOTE, LOCAL_OUTPUT, NEW_TASK_HINT, ORG_CONFIG, PILL, PROMPT, RESULT, RULE,
+    is_sticky_prompt, is_tool_group, Class, AGENTS_STOPPED, BANNER, BLANK, DOT, FOOTER,
+    HOOK_TIMEOUT_NOTE, LOCAL_OUTPUT, NEW_TASK_HINT, ORG_CONFIG, PILL, PROMPT, RESULT, RULE,
     SEND_HINT, SIDE_HINT, SLASH_MENU, SPINNER, STATUS, TASK_STILL_RUNNING, THINKING_SUMMARY,
     THOUGHT, TIMING, USAGE_CREDITS_HINT, WARNING,
 };
@@ -205,6 +206,14 @@ impl Builder {
         if rows::is_pill_only(row) {
             return self.chrome(i, PILL);
         }
+        // The hint under a running command leaves the blocks, a row inside a warning notice keeps
+        // its own rule, the notice chain goes on.
+        let running = matches!(&self.cur, Cur::Open(BlockKind::Tool(ToolState::Running), _));
+        if let Some(rule) = parse_form(row, running).filter(|_| !in_notice) {
+            // The block stays open, the row is accounted directly.
+            self.account[i] = Some(RowAccount::Chrome(rule));
+            return;
+        }
         match row.text.chars().next() {
             None => self.blank(i),
             Some(g @ (DOT | PROMPT)) => self.start_marker(i, g, row),
@@ -370,13 +379,6 @@ impl Builder {
         if rows::is_send_hint(row) {
             self.account[i] = Some(RowAccount::Chrome(SEND_HINT));
             self.queue_open_prompt();
-            return;
-        }
-        if rows::is_ctrl_b_hint(row)
-            && matches!(&self.cur, Cur::Open(BlockKind::Tool(ToolState::Running), _))
-        {
-            // The hint under a running command, the block stays open.
-            self.account[i] = Some(RowAccount::Chrome(CTRL_B_HINT));
             return;
         }
         if rows::is_hook_timeout_note(trimmed) && self.under_background_command() {

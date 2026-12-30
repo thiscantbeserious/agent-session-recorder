@@ -99,6 +99,9 @@ mod terminal_events_test;
 #[path = "integration/transcript_ledger_retire_test.rs"]
 mod transcript_ledger_retire_test;
 
+#[path = "integration/transcript_ledger_chrome_output_test.rs"]
+mod transcript_ledger_chrome_output_test;
+
 #[path = "integration/transcript_block_id_gap_test.rs"]
 mod transcript_block_id_gap_test;
 #[path = "integration/transcript_block_id_test.rs"]
@@ -218,6 +221,9 @@ mod transcript_claude_nearmiss_test;
 
 #[path = "integration/transcript_claude_rows_test.rs"]
 mod transcript_claude_rows_test;
+
+#[path = "integration/transcript_chrome_table_test.rs"]
+mod transcript_chrome_table_test;
 
 #[path = "integration/transcript_claude_spinner_grammar_test.rs"]
 mod transcript_claude_spinner_grammar_test;

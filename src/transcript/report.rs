@@ -46,6 +46,9 @@ pub struct Report {
     /// Per `fated` row the seq of the first entry of the kept item that holds it (superseded and
     /// collapsed-detail rows), `None` otherwise (report only).
     pub fate_holders: Vec<Option<u64>>,
+    /// Per `fated` row the window block id and the row position of a chrome row, `None` for every
+    /// other fate.
+    pub fate_places: Vec<Option<(String, usize)>>,
     /// Every block copy that left the output as a scroll-back redraw (decision 63).
     pub scrollback_redraw: Vec<ScrollbackDrop>,
     /// Rows erased in place less than 500 ms after they were set, so not kept (ADR 6.6.1).
@@ -61,6 +64,20 @@ pub struct Report {
 }
 
 impl Report {
+    /// The listing line of the replaced block `i` (`fated`), for the gate listing.
+    pub fn fate_line(&self, i: usize) -> serde_json::Value {
+        let (fate, time, text) = &self.fated[i];
+        let holder = self.fate_holders.get(i).copied().flatten();
+        let place = self.fate_places.get(i).cloned().flatten();
+        let mut line = serde_json::json!({"kind": "fate", "fate": fate, "text": text, "time": time, "holder_seq": holder});
+        // Only a chrome row has them: every other line stays as it was.
+        if let Some((block, row)) = place {
+            line["block"] = block.into();
+            line["row"] = row.into();
+        }
+        line
+    }
+
     /// Adds the accounts of parsed rows to the totals.
     pub(super) fn tally(&mut self, accounts: &[RowAccount]) {
         for account in accounts {

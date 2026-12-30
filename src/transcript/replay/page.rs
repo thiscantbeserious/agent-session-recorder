@@ -107,20 +107,24 @@ impl Replay<'_> {
                 self.report.page_rows += rows.len() as u64;
                 self.report.tally(&parsed.rows);
                 self.report.blocks_fed += parsed.blocks.len() as u64;
-                let (held, blocks): (Vec<_>, Vec<_>) = parsed
+                let forms = self.drawn_blocks(&rows[..conversation_rows], &parsed);
+                let (held, fed): (Vec<_>, Vec<_>) = parsed
                     .blocks
                     .iter()
                     .cloned()
-                    .map(|mut b| {
+                    .zip(forms)
+                    .map(|(mut b, f)| {
                         self.resolve_grey(&mut b);
-                        b
+                        (b, f)
                     })
-                    .partition(|b| b.repeat.is_some());
+                    .partition(|(b, _)| b.repeat.is_some());
+                let held: Vec<_> = held.into_iter().map(|(b, _)| b).collect();
+                let (blocks, drawn): (Vec<_>, Vec<_>) = fed.into_iter().unzip();
                 held.iter().for_each(|b| self.ledger.hold(b, self.now_ms));
                 let agent = self.agent;
                 let placed = self
                     .ledger
-                    .align_keyed(&blocks, self.now_ms, &|text| agent.call_key(text))?;
+                    .align_drawn(&blocks, &drawn, self.now_ms, &|text| agent.call_key(text))?;
                 if placed {
                     self.flush_strip()?;
                     let (drawn, cover) = self.drawn(&conversation);
@@ -134,6 +138,29 @@ impl Replay<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Per block fed to the ledger the rule of the chrome table when every row of that block was
+    /// drawn as a table form (by row position on this page), else `None`.
+    fn drawn_blocks(
+        &self,
+        rows: &[Row],
+        parsed: &super::super::Parsed,
+    ) -> Vec<Option<&'static str>> {
+        let forms = self.agent.drawn_forms(rows);
+        let mut rule: Vec<Option<Option<&'static str>>> = vec![None; parsed.blocks.len()];
+        for (row, account) in parsed.rows.iter().enumerate() {
+            if let RowAccount::InBlock(b) | RowAccount::InGap(b) = account {
+                let one = forms.get(row).copied().flatten();
+                let blank = rows.get(row).is_some_and(|r| r.text.trim().is_empty());
+                rule[*b] = match (rule[*b], blank) {
+                    (cur, true) => cur,
+                    (None, _) => Some(one),
+                    (Some(a), _) => Some(a.filter(|_| a == one)),
+                };
+            }
+        }
+        rule.into_iter().map(Option::flatten).collect()
     }
 
     /// A tied or scrolled-up page lies in the strip like an overlay frame. A row the page parse

@@ -232,6 +232,7 @@ impl Replay<'_> {
         self.report.dropped = done.dropped;
         self.report.fated = done.fated;
         self.report.fate_holders = done.fate_holders;
+        self.report.fate_places = done.fate_places;
         self.report.scrollback_redraw = done.scrollback_redraw;
         self.report.versioned = versioned;
         Ok((entries, self.report))

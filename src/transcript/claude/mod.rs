@@ -9,6 +9,7 @@ mod check_plan;
 mod check_repeat;
 mod check_tool;
 mod check_words;
+mod chrome_table;
 mod frame;
 mod markers;
 mod parse;
@@ -124,6 +125,10 @@ impl Agent for Claude {
         });
         let first = rules.next()?;
         (!first.is_empty() && rules.all(|r| r == first)).then_some(first)
+    }
+
+    fn drawn_forms(&self, rows: &[Row]) -> Vec<Option<&'static str>> {
+        rows.iter().map(chrome_table::drawn_form).collect()
     }
 
     fn end_rows<'a>(&self, rows: &'a [Row]) -> &'a [Row] {

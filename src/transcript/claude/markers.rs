@@ -36,6 +36,14 @@ pub const THOUGHT: &str = "thought";
 pub const THINKING_SUMMARY: &str = "thinking-summary";
 pub const NEW_TASK_HINT: &str = "new-task-hint";
 pub const PILL: &str = "new-messages-pill";
+// The chrome table (decision 66), forms measured 2026-12-30 over the 33 paired recordings.
+pub const CLIPBOARD_TOAST: &str = "clipboard-toast";
+pub const CLIPBOARD_TOAST_CONFIG: &str = "clipboard-toast-config";
+pub const EFFORT_HINT: &str = "effort-hint";
+pub const IMAGE_PASTE_HINT: &str = "image-paste-hint";
+pub const WAITING_AGENTS: &str = "waiting-agents";
+pub const WAITING_WORKFLOWS: &str = "waiting-workflows";
+pub const TIP_ROW: &str = "tip-row";
 
 /// The only names a `RowAccount::Chrome` may carry.
 pub const CHROME_RULES: &[&str] = &[
@@ -62,6 +70,13 @@ pub const CHROME_RULES: &[&str] = &[
     THINKING_SUMMARY,
     NEW_TASK_HINT,
     PILL,
+    CLIPBOARD_TOAST,
+    CLIPBOARD_TOAST_CONFIG,
+    EFFORT_HINT,
+    IMAGE_PASTE_HINT,
+    WAITING_AGENTS,
+    WAITING_WORKFLOWS,
+    TIP_ROW,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

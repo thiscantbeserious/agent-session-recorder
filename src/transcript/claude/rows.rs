@@ -93,7 +93,7 @@ impl<'a> P<'a> {
 
 /// The first cell's colour on the default background. The 256-colour palette of the same look
 /// (live recordings of Claude Code 2.1.322 in tmux) is read as the RGB colour it stands for.
-fn first_fg(style: &CellStyle) -> Option<Color> {
+pub(super) fn first_fg(style: &CellStyle) -> Option<Color> {
     let fg = match style.fg {
         Color::Indexed(246) => GREY,
         Color::Indexed(244) => RULE_GREY,
@@ -389,13 +389,6 @@ pub fn is_send_hint(row: &Row) -> bool {
     let on_prompt_bg = super::markers::is_prompt_bg(&row.first) && row.first.fg == GREY;
     (first_fg(&row.first) == Some(GREY) || on_prompt_bg)
         && row.text == "  ctrl+x ctrl+s to send now"
-}
-
-/// Indent 5, grey, exactly `(ctrl+b to run in background)`: the hint under a running shell command
-/// (measured 2026-12-04 on 22 of 35 archive recordings, ADR 3.4). The caller checks it sits under
-/// a running tool.
-pub fn is_ctrl_b_hint(row: &Row) -> bool {
-    first_fg(&row.first) == Some(GREY) && row.text == "     (ctrl+b to run in background)"
 }
 
 /// Indent 5, grey, exactly `/usage-credits to request more usage from your admin.`: the second
